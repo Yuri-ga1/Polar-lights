@@ -254,5 +254,5 @@ def plot_gim_map_on_ax(
         vmax=GIM_TEC_LIMITS.vmax,
         transform=ccrs.PlateCarree(),
     )
-    ax.set_title(title)
+    ax.set_title(title, y=1.0)
     return img

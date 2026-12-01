@@ -34,7 +34,7 @@ def plot_cosmic_ray_variations(
     end_datetime: str | None = None,
 ):
     labels_count = len(stations)
-    labels = panel_labels(labels_count)
+    labels = panel_labels(labels_count + 1)
     formatter = DateFormatter("%H:%M\n%d %b")
 
     cr_df = cr_df.copy()
@@ -56,7 +56,13 @@ def plot_cosmic_ray_variations(
         if kp_df is None or kp_df.empty:
             raise ValueError("Kp data has no points in the selected datetime range.")
 
-    fig, axes = plt.subplots(labels_count+1, 1, figsize=(18, 16), sharex=True)
+    fig, axes = plt.subplots(
+        labels_count + 1,
+        1,
+        figsize=(18, max(8, 4 * (labels_count + 1))),
+        sharex=True,
+        layout="constrained",
+    )
 
     if use_exact_range:
         xlim = (pd.Timestamp(start_dt), pd.Timestamp(end_dt))
@@ -111,13 +117,12 @@ def plot_cosmic_ray_variations(
     ax_kp.set_title(labels[-1], loc="left", x=0.0125, y=0.75, weight="bold")
 
 
-    fig.suptitle(_format_month_title(title_start, title_end), fontsize=30, y=0.995)
-    align_ylabels(axes, left_x=-0.055)
-    fig.subplots_adjust(hspace=0.5, top=0.97, bottom=0.08, left=0.1, right=0.97)
+    fig.suptitle(_format_month_title(title_start, title_end), fontsize=30)
+    fig.align_ylabels(axes)
 
     os.makedirs(save_dir, exist_ok=True)
     save_path = os.path.join(save_dir, "Cosmic_Ray.png")
 
-    fig.savefig(save_path)
+    fig.savefig(save_path, bbox_inches="tight", pad_inches=0.12)
     get_logger(__name__).info("Plot saved", extra={"event": "plot_saved", "context": {"path": save_path}})
     return fig
