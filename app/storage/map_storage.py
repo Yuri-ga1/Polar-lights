@@ -67,11 +67,11 @@ class HDF5MapStorage:
         publish(temporary, self.path)
         return added
 
-    def ingest_slices(self, slices: dict[datetime, object]) -> int:
+    def ingest_slices(self, slices: dict[datetime, object], *, overwrite: bool = False) -> int:
         with raw_lock(self.path.parent.parent.parent / "raw" / "gim"):
-            return self._ingest_slices(slices)
+            return self._ingest_slices(slices, overwrite=overwrite)
 
-    def _ingest_slices(self, slices: dict[datetime, object]) -> int:
+    def _ingest_slices(self, slices: dict[datetime, object], *, overwrite: bool = False) -> int:
         """Append parsed non-HDF5 map slices (for example IONEX/GIM) by UTC timestamp."""
         if not slices:
             return 0
@@ -86,6 +86,8 @@ class HDF5MapStorage:
                 added = 0
                 for timestamp, values in slices.items():
                     key = timestamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+                    if overwrite and key in target:
+                        del target[key]
                     if key not in target:
                         target.create_dataset(key, data=values, compression="gzip")
                         added += 1
