@@ -8,7 +8,7 @@ import h5py
 import numpy as np
 from astropy.io import fits
 from filelock import FileLock
-from sunpy.map import Map
+from sunpy.map import Map, MapMetaValidationError
 from sunpy.time import parse_time
 
 from app.storage.atomic import publish
@@ -73,7 +73,7 @@ def read_scientific_fits(path):
                 solar_map = Map(data, header)
                 validate_sdo_map(solar_map)
                 return solar_map, header
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, MapMetaValidationError) as exc:
         raise SDOValidationError("Invalid scientific FITS") from exc
     raise SDOValidationError("No two-dimensional FITS image")
 
