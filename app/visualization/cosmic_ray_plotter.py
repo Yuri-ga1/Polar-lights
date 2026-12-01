@@ -89,11 +89,7 @@ def plot_cosmic_ray_variations(
         ax.set_yticks(yt)
 
         ax.xaxis.set_major_formatter(formatter)
-        ax.set_xlim(xlim[0], xlim[1])
-        if isinstance(ticks, mdates.DateLocator):
-            ax.xaxis.set_major_locator(ticks)
-        else:
-            ax.set_xticks(ticks)
+        set_time_ticks_with_end(ax, xlim, ticks)
 
         ax.tick_params(axis="x", pad=20, labelbottom=True)
         style_axes(ax)
@@ -107,11 +103,7 @@ def plot_cosmic_ray_variations(
     plot_kp_bars(ax=ax_kp, kp_df=kp_df, set_xlabel=True)
 
     ax_kp.xaxis.set_major_formatter(formatter)
-    ax_kp.set_xlim(xlim[0], xlim[1])
-    if isinstance(ticks, mdates.DateLocator):
-        ax_kp.xaxis.set_major_locator(ticks)
-    else:
-        ax_kp.set_xticks(ticks)
+    set_time_ticks_with_end(ax_kp, xlim, ticks)
     ax_kp.tick_params(axis="x", pad=20)
     style_axes(ax_kp)
     ax_kp.set_title(labels[-1], loc="left", x=0.0125, y=0.75, weight="bold")

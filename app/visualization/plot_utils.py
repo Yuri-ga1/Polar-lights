@@ -96,6 +96,22 @@ def style_axes(ax):
         spine.set_color("gray")
     ax.grid(True)
 
+
+def set_time_ticks_with_end(ax, xlim, ticks) -> None:
+    """Include the exact right boundary without crowding the preceding tick."""
+    left, right = mdates.date2num(xlim)
+    if isinstance(ticks, mdates.DateLocator):
+        values = ticks.tick_values(*xlim)
+    else:
+        values = mdates.date2num(ticks)
+    values = np.unique(values)
+    spacing = np.median(np.diff(values)) if len(values) > 1 else right - left
+    values = values[(values >= left) & (values < right)]
+    if len(values) and right - values[-1] < spacing / 2:
+        values = values[:-1]
+    ax.set_xticks(np.append(values, right))
+    ax.set_xlim(*xlim)
+
 def kp_colors(kp_values: pd.Series) -> list[str]:
     colors: list[str] = []
     for val in kp_values:

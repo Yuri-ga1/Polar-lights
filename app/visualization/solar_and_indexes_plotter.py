@@ -44,11 +44,7 @@ def _common_xlim_and_ticks(
 
 
 def _style_x(ax: plt.Axes, xlim, day_ticks, formatter, show_xlabel: bool = False) -> None:
-    ax.set_xlim(*xlim)
-    if isinstance(day_ticks, mdates.DateLocator):
-        ax.xaxis.set_major_locator(day_ticks)
-    else:
-        ax.set_xticks(day_ticks)
+    set_time_ticks_with_end(ax, xlim, day_ticks)
     ax.xaxis.set_major_formatter(formatter)
     ax.tick_params(axis="x", pad=20, labelbottom=True)
     if show_xlabel:
