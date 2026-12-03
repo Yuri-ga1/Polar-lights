@@ -14,8 +14,8 @@ from tempfile import TemporaryDirectory
 
 from astropy.io import fits
 
+from app.pipeline.solar_disk_pipeline import SolarDiskConfig, prepare_solar_disk
 from app.solar.archive_request_pacer import ArchiveRequestPacer
-from app.solar.jsoc_provider import JSOCProvider
 from app.solar.jsoc_transport import DRMSClient
 from app.solar.sdo import JSOCSettings, SDOProduct, drms_time
 from app.storage.sdo_storage import sha256
@@ -71,21 +71,31 @@ class CoronalHoleAIADownloader:
             if self._runtime is not None:
                 self._runtime.cleanup()
 
-    def _provider(self):
-        if self.provider is None:
+    def _get_fits(self, target, email):
+        if self.provider is not None:
+            return self.provider.get_fits(
+                target, email=email, tolerance_seconds=self.tolerance
+            )
+        if self.client is None:
             # Working files stay in the runtime's temporary storage, never on Drive.
             self._runtime = TemporaryDirectory(prefix="polar-aia-")
             settings = JSOCSettings(
                 search_window_seconds=self.tolerance, keep_fits=True, quick=False
             )
             self.client = DRMSClient(settings, request_pacer=self._pacer)
-            self.provider = JSOCProvider(
-                self._runtime.name,
-                product=AIA193,
-                settings=settings,
-                client=self.client,
-            )
-        return self.provider
+            self._settings = settings
+        config = SolarDiskConfig(
+            requested_time=target,
+            provider="jsoc",
+            jsoc_email=email,
+            sdo_product=AIA193,
+            jsoc=self._settings,
+            download_base_dir=self._runtime.name,
+            max_time_delta_minutes=self.tolerance / 60,
+            annotate_active_regions=False,
+            save=False,
+        )
+        return prepare_solar_disk(config, fits_only=True, client=self.client)
 
     def download(self, *, email=None, data_dir=None, dry_run=False, limit=None):
         """One streaming pass; write only final FITS alongside existing boundaries."""
@@ -130,11 +140,7 @@ class CoronalHoleAIADownloader:
                     target.strftime("%Y-%m-%d %H:%M:%S"),
                     destination,
                 )
-                raw, provenance = self._provider().get_fits(
-                    target,
-                    email=email,
-                    tolerance_seconds=self.tolerance,
-                )
+                raw, provenance = self._get_fits(target, email)
                 raw = Path(raw)
                 actual = datetime.fromisoformat(provenance["record_time_utc"])
                 delta = (actual - target).total_seconds()

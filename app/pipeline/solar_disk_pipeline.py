@@ -7,12 +7,8 @@ import json
 import logging
 from collections.abc import Sequence
 
-import matplotlib.pyplot as plt
-
 from app.logging_config import logged_stage
 from app.solar.models import SolarDiskConfig
-from app.solar.solar_processor import SolarProcessor
-from app.visualization.solar_disk_plotter import plot_solar_disk_on_ax
 
 __all__ = [
     "SolarDiskConfig",
@@ -22,8 +18,14 @@ __all__ = [
 ]
 
 
-def prepare_solar_disk(config: SolarDiskConfig):
-    """Download/cache and process a typed product, also accepted by PlotConstructor."""
+def prepare_solar_disk(config: SolarDiskConfig, *, fits_only=False, client=None):
+    """Prepare a solar map, or return (FITS path, provenance) without plotting/NOAA."""
+    if fits_only:
+        from app.solar.providers import download_solar_fits
+
+        return download_solar_fits(config, client=client)
+    from app.solar.solar_processor import SolarProcessor
+
     return SolarProcessor(config.cache_dir).load(config)
 
 
@@ -49,6 +51,10 @@ def _save(fig, configs, datasets):
 @logged_stage("processing", entry=True)
 def build_solar_disks(configs: Sequence[SolarDiskConfig]):
     """Build 1 × N disks. First config sets output file/dpi; figsize is per panel."""
+    import matplotlib.pyplot as plt
+
+    from app.visualization.solar_disk_plotter import plot_solar_disk_on_ax
+
     if not configs:
         raise ValueError("Provide at least one SolarDiskConfig")
     datasets = [prepare_solar_disk(config) for config in configs]
@@ -76,6 +82,8 @@ def build_solar_disk(config: SolarDiskConfig):
 
 
 def main():
+    import matplotlib.pyplot as plt
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--provider", choices=("helioviewer", "jsoc", "auto"), default="helioviewer"

@@ -44,16 +44,33 @@ class HelioviewerProvider:
         }
 
 
-def load_disk(config):
-    if config.provider == "helioviewer":
-        return HelioviewerProvider().get(config)
-    provider = JSOCProvider(config.download_base_dir, config.sdo_product, config.jsoc)
+def _load_jsoc(config, *, fits_only=False, client=None):
+    provider = JSOCProvider(
+        config.download_base_dir, config.sdo_product, config.jsoc, client=client
+    )
     try:
-        solar_map, provenance = provider.get(
+        acquire = provider.get_fits if fits_only else provider.get
+        return acquire(
             config.requested_time,
             email=config.jsoc_email,
             tolerance_seconds=config.max_time_delta_minutes * 60,
         )
+    finally:
+        provider.close()
+
+
+def download_solar_fits(config, *, client=None):
+    """Use the solar-disk acquisition path, retaining only the original FITS."""
+    if config.provider != "jsoc":
+        raise ValueError("FITS-only acquisition requires provider='jsoc'")
+    return _load_jsoc(config, fits_only=True, client=client)
+
+
+def load_disk(config):
+    if config.provider == "helioviewer":
+        return HelioviewerProvider().get(config)
+    try:
+        solar_map, provenance = _load_jsoc(config)
         return solar_map, {**provenance, "jsoc": provenance}
     except (
         JSOCError,
@@ -81,5 +98,3 @@ def load_disk(config):
             "fallback": True,
             "fallback_reason": type(exc).__name__,
         }
-    finally:
-        provider.close()

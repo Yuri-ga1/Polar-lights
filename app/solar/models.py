@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any
 
 from app.solar.sdo import JSOCSettings, SDOProduct, utc_datetime
-from app.visualization.plot_settings import DPI
 
 __all__ = [
     "ActiveRegion",
@@ -29,7 +28,7 @@ class SolarDiskConfig:
     download_base_dir: str | Path = "files"
     plots_base_dir: str | Path = "results"
     figsize: tuple[float, float] = (9, 9)
-    dpi: int = DPI
+    dpi: int = 300
     filename: str | None = None
     label_offset: tuple[float, float] = (9, 10)
     label_fontsize: float = 11
