@@ -1,34 +1,14 @@
-"""Build a self-contained Colab notebook and an optional local boundary archive."""
+"""Build a GitHub-based Colab notebook and an optional local boundary archive."""
 
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
-import io
 import json
 import textwrap
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCES = (
-    "app/__init__.py",
-    "app/logging_config.py",
-    "app/solar/__init__.py",
-    "app/solar/archive_request_pacer.py",
-    "app/solar/coronal_hole_aia_downloader.py",
-    "app/solar/jsoc_index.py",
-    "app/solar/jsoc_provider.py",
-    "app/solar/jsoc_transport.py",
-    "app/solar/sdo.py",
-    "app/storage/atomic.py",
-    "app/storage/data_paths.py",
-    "app/storage/raw_retention.py",
-    "app/storage/sdo_storage.py",
-    "app/storage/timeseries.py",
-    "config/requirements-colab-aia.txt",
-)
 
 
 def cell(kind, source, name):
@@ -43,16 +23,7 @@ def cell(kind, source, name):
     return result
 
 
-def make_notebook():
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        for name in SOURCES:
-            info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
-            info.compress_type = zipfile.ZIP_DEFLATED
-            archive.writestr(info, (ROOT / name).read_bytes())
-    payload = buffer.getvalue()
-    encoded = base64.b64encode(payload).decode("ascii")
-    digest = hashlib.sha256(payload).hexdigest()
+def make_notebook(repo_ref="Solar-disk-plotter"):
     cells = [
         cell(
             "markdown",
@@ -60,17 +31,19 @@ def make_notebook():
         # AIA 193 Å для границ корональных дыр — Google Colab
 
         Откройте этот файл `.ipynb` в Colab и выполняйте ячейки сверху вниз.
-        CPU достаточно. Код из репозитория уже вложен в ноутбук: GitHub, git clone
-        и публикация локальных изменений не нужны.
+        CPU достаточно. Ячейка установки клонирует репозиторий с GitHub и устанавливает
+        зависимости. Colab открывает из GitHub только сам ноутбук; для импорта
+        модулей `app` нужна локальная копия репозитория в среде Colab.
+        В `REPO_REF` укажите ту же ветку, из которой открыли ноутбук.
 
         1. Подключите Google Drive.
-        2. Загрузите `coronal_hole_boundaries.zip` в `Мой диск/Polar-lights/`
-           или положите исходные файлы границ в `Polar-lights/boundaries/`, сохранив подпапки.
+        2. Проверьте путь `DATA_DIR`: дерево данных на Drive такое же, как в репозитории.
+           Локальному `files/solarmonitor/data/` соответствует `Мой диск/solarmonitor/data/`.
         3. Выполните предварительную проверку, затем ячейку скачивания и введите
            зарегистрированный в JSOC email.
 
         FITS и JSON сохраняются в той же папке, что и соответствующий файл границ:
-        `Мой диск/Polar-lights/boundaries/.../meta/`. Журнал — в
+        `Мой диск/solarmonitor/data/.../meta/`. Журнал — в
         `Polar-lights/logs/`, состояние экспорта — в `Polar-lights/state/`.
         При новой сессии подключите тот же диск и выполните ячейки заново.
         Готовые FITS проверяются локально **до создания JSOC-клиента**;
@@ -96,42 +69,38 @@ def make_notebook():
         cell(
             "code",
             f"""
-        # Вложенный снимок исходников. Генератор: scripts/build_coronal_hole_colab.py
-        import base64
-        import hashlib
-        import io
+        import os
         import subprocess
         import sys
         import zipfile
         from pathlib import Path
 
-        if sys.version_info < (3, 11):
-            raise RuntimeError('Нужен Python 3.11 или новее')
-        CODE_DIR = Path('/content/polar-aia-code')
-        payload = base64.b64decode('{encoded}')
-        assert hashlib.sha256(payload).hexdigest() == '{digest}'
-        CODE_DIR.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-            archive.extractall(CODE_DIR)
-        subprocess.check_call([
+        REPO_REF = {repo_ref!r}  # Ветка GitHub, из которой открыт ноутбук.
+        if not Path('/content/Polar-lights/.git').is_dir():
+            subprocess.run([
+                'git', 'clone', '--depth', '1', '--branch', REPO_REF,
+                'https://github.com/Yuri-ga1/Polar-lights.git', '/content/Polar-lights',
+            ], check=True)
+        os.chdir('/content/Polar-lights')
+        if str(Path.cwd()) not in sys.path:
+            sys.path.insert(0, str(Path.cwd()))
+        subprocess.run([
             sys.executable, '-m', 'pip', 'install', '-q',
-            '-r', str(CODE_DIR / 'config/requirements-colab-aia.txt'),
-        ])
-        if str(CODE_DIR) not in sys.path:
-            sys.path.insert(0, str(CODE_DIR))
-        print('Код и зависимости готовы. При запросе Colab перезапустите среду и повторите ячейки.')
+            '-r', 'config/requirements-colab-aia.txt',
+        ], check=True)
+        print('Репозиторий и зависимости готовы. При запросе Colab перезапустите среду и повторите ячейки.')
         """,
             "install-code",
         ),
         cell(
             "code",
             """
-        # Меняйте эти пути только при необходимости.
-        DRIVE_BASE = Path('/content/drive/MyDrive/Polar-lights')
-        DATA_DIR = DRIVE_BASE / 'boundaries'
-        LEGACY_OUTPUT_DIR = DRIVE_BASE / 'aia193'  # Прежняя папка: только для поиска готовых FITS
+        # DRIVE_BASE заменяет локальный префикс files/; остальная структура та же.
+        DRIVE_BASE = Path('/content/drive/MyDrive')
+        DATA_DIR = DRIVE_BASE / 'solarmonitor' / 'data'
+        LEGACY_OUTPUT_DIR = DRIVE_BASE / 'Polar-lights/aia193'  # Прежняя папка: только для поиска готовых FITS
         BOUNDARY_ZIP = DRIVE_BASE / 'coronal_hole_boundaries.zip'
-        STATE_SNAPSHOT = DRIVE_BASE / 'state/jsoc-exports.sqlite'
+        STATE_SNAPSHOT = DRIVE_BASE / 'Polar-lights/state/jsoc-exports.sqlite'
         # SQLite/WAL, блокировки и временные raw FITS работают на локальном диске Colab.
         RUNTIME_ROOT = Path('/content/polar-aia-runtime')
         TOLERANCE_SECONDS = 60
@@ -140,7 +109,6 @@ def make_notebook():
         if not Path('/content/drive/MyDrive').is_dir():
             raise RuntimeError('Сначала подключите Google Drive')
         DRIVE_BASE.mkdir(parents=True, exist_ok=True)
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
         print('Границы:', DATA_DIR)
         print('Результаты: рядом с каждым arm_ch_location_*.txt')
         """,
@@ -188,7 +156,7 @@ def make_notebook():
         from datetime import UTC, datetime
         from app.solar.coronal_hole_aia_downloader import CoronalHoleAIADownloader
 
-        log_dir = DRIVE_BASE / 'logs'
+        log_dir = DRIVE_BASE / 'Polar-lights/logs'
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / f'aia193_{datetime.now(UTC):%Y%m%d_%H%M%S}.log'
         logging.basicConfig(
@@ -252,7 +220,7 @@ def make_notebook():
         cell(
             "markdown",
             """
-        Не удаляйте `boundaries` и `state` между сессиями.
+        Не удаляйте `solarmonitor/data` и `Polar-lights/state` между сессиями.
         Готовые FITS из прежней папки `aia193` или подпапки `aia` переиспользуются:
         при загрузке создаётся копия рядом с файлом границ без обращения к JSOC.
         Исходные копии остаются на месте. FITS и JSON проверяются по
@@ -291,6 +259,11 @@ def main(argv=None):
         default=ROOT / "notebooks/03_coronal_hole_aia_colab.ipynb",
     )
     parser.add_argument(
+        "--ref",
+        default="Solar-disk-plotter",
+        help="GitHub branch or tag for the Colab clone",
+    )
+    parser.add_argument(
         "--boundaries",
         type=Path,
         help="Also package boundary files below this directory",
@@ -301,7 +274,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     args.notebook.parent.mkdir(parents=True, exist_ok=True)
     args.notebook.write_text(
-        json.dumps(make_notebook(), ensure_ascii=False, indent=1) + "\n",
+        json.dumps(make_notebook(args.ref), ensure_ascii=False, indent=1) + "\n",
         encoding="utf-8",
     )
     print(args.notebook)
