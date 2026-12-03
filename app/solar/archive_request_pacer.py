@@ -38,6 +38,7 @@ class ArchiveRequestPacer:
         self._requests_since_long_pause = 0
         self._next_long_pause_after = self._random_long_pause_request_count()
         self._last_request = None
+        self.context = ""
 
     def _pause(self, seconds):
         # Deliberately unbounded for server throttling: never hammer the host.
@@ -52,9 +53,10 @@ class ArchiveRequestPacer:
             return
         seconds = random.uniform(*self.long_pause_seconds)
         logger.info(
-            "Long server cooldown after %d requests: %.1f minutes",
+            "Пауза после %d запросов: %.1f мин%s",
             self._requests_since_long_pause,
             seconds / 60,
+            f" | {self.context}" if self.context else "",
         )
         self._pause(seconds)
         self._requests_since_long_pause = 0

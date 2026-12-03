@@ -272,7 +272,7 @@ class JSOCProvider:
             try:
                 urls = self._ready(saved)
                 try:
-                    self.client.download(urls[0], raw)
+                    self._download_fits(urls[0], raw, record)
                 except ExportUnavailable:
                     if not saved["remote_id"]:
                         raise
@@ -281,7 +281,7 @@ class JSOCProvider:
                     saved["status"] = "pending"
                     saved["urls"] = None
                     urls = self._ready(saved)
-                    self.client.download(urls[0], raw)
+                    self._download_fits(urls[0], raw, record)
                 return
             except ExportUnavailable:
                 self.index.export_update(
@@ -316,7 +316,14 @@ class JSOCProvider:
             self.index.export_update(key, urls=urls)
         saved = self.index.latest_export(identity, method)
         urls = urls or self._ready(saved)
-        self.client.download(urls[0], raw)
+        self._download_fits(urls[0], raw, record)
+
+    def _download_fits(self, url, raw, record):
+        logger.info(
+            "JSOC: начинаем передачу FITS, кадр %s UTC",
+            record.utc.strftime("%Y-%m-%d %H:%M:%S.%f"),
+        )
+        self.client.download(url, raw)
 
     def _ready(self, saved):
         deadline = time.monotonic() + self.settings.wait_timeout
@@ -329,6 +336,11 @@ class JSOCProvider:
             if time.monotonic() + delay > deadline:
                 raise JSOCError("Export wait timed out; saved export can be resumed")
             if delay:
+                logger.info(
+                    "JSOC готовит экспорт %s; следующая проверка через %.0f с. FITS ещё не сохранён.",
+                    saved["remote_id"],
+                    delay,
+                )
                 time.sleep(delay)
             # Persist before polling so a crash/network outage cannot cause a
             # second worker to immediately repeat the same status request.

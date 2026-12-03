@@ -24,7 +24,10 @@ def _stop(signum, _frame):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--root", type=Path, default=ROOT / "files", help="Shared data/cache root"
+        "--root",
+        type=Path,
+        default=ROOT / "files",
+        help="Root directory containing boundary files",
     )
     parser.add_argument(
         "--data-dir", type=Path, help="Recursively scan this directory (default: root)"
@@ -59,7 +62,7 @@ def main(argv=None):
                 limit=args.limit,
             )
     except KeyboardInterrupt:
-        logger.info("Stopped; existing FITS and JSOC exports will be reused on restart")
+        logger.info("Stopped; existing FITS will be skipped on restart")
         return 130
     except Exception:
         logger.exception("Download failed")
