@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 from datetime import UTC, datetime
+from itertools import islice
 from pathlib import Path
 
 from filelock import FileLock
@@ -41,6 +42,15 @@ def boundary_time(path):
             if match:
                 return datetime.strptime(match[1], "%Y%m%d_%H%M%S").replace(tzinfo=UTC)
     raise ValueError(f"Missing Date(utime) in {path}")
+
+
+def boundary_files(directory):
+    """Yield files as encountered, visiting newer date directories first."""
+    for folder, directories, filenames in os.walk(directory):
+        directories.sort(reverse=True)
+        for name in sorted(filenames, reverse=True):
+            if name.startswith("arm_ch_location_") and name.endswith(".txt"):
+                yield Path(folder) / name
 
 
 class CoronalHoleAIADownloader:
@@ -94,7 +104,7 @@ class CoronalHoleAIADownloader:
         return self.provider
 
     def download(self, *, email=None, data_dir=None, dry_run=False, limit=None):
-        """Visit newest paths first; failed files remain eligible on every run."""
+        """Process each boundary immediately, without an archive-wide prescan."""
         data_dir = Path(data_dir).resolve() if data_dir else self.root
         if not data_dir.is_dir():
             raise ValueError(f"Data directory does not exist: {data_dir}")
@@ -108,8 +118,8 @@ class CoronalHoleAIADownloader:
         # The provider additionally coordinates product/export/raw access with other callers.
         self.root.mkdir(parents=True, exist_ok=True)
         with FileLock(str(self.root / ".coronal-hole-aia.lock"), timeout=0):
-            paths = sorted(data_dir.rglob("arm_ch_location_*.txt"), reverse=True)
-            for source in paths[:limit] if limit else paths:
+            paths = boundary_files(data_dir)
+            for source in islice(paths, limit) if limit else paths:
                 try:
                     target = boundary_time(source)
                     destination_dir = source.parent

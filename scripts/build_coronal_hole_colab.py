@@ -28,54 +28,29 @@ def make_notebook(repo_ref="Solar-disk-plotter"):
         cell(
             "markdown",
             """
-        # AIA 193 Å для границ корональных дыр — Google Colab
+        # AIA 193 Å для границ корональных дыр
 
-        Откройте этот файл `.ipynb` в Colab и выполняйте ячейки сверху вниз.
-        CPU достаточно. Ячейка установки клонирует репозиторий с GitHub и устанавливает
-        зависимости. Colab открывает из GitHub только сам ноутбук; для импорта
-        модулей `app` нужна локальная копия репозитория в среде Colab.
-        В `REPO_REF` укажите ту же ветку, из которой открыли ноутбук.
+        Выполните две ячейки: настройку окружения, затем загрузку.
+        `files/` заменяется на `/content/drive/MyDrive/`; остальная структура та же.
+        FITS и JSON сохраняются рядом с соответствующим `arm_ch_location_*.txt`.
+        Готовый FITS проверяется при обработке его файла границ и повторно не скачивается.
 
-        1. Подключите Google Drive.
-        2. Проверьте путь `DATA_DIR`: дерево данных на Drive такое же, как в репозитории.
-           Локальному `files/solarmonitor/data/` соответствует `Мой диск/solarmonitor/data/`.
-        3. Выполните предварительную проверку, затем ячейку скачивания и введите
-           зарегистрированный в JSOC email.
-
-        FITS и JSON сохраняются в той же папке, что и соответствующий файл границ:
-        `Мой диск/solarmonitor/data/.../meta/`. Журнал — в
-        `Polar-lights/logs/`, состояние экспорта — в `Polar-lights/state/`.
-        При новой сессии подключите тот же диск и выполните ячейки заново.
-        Готовые FITS проверяются локально **до создания JSOC-клиента**;
-        повторный запуск с теми же данными не делает запросов для этих кадров.
-        Если JSON не успел сохраниться, готовый FITS проверяется и запись восстанавливается.
-
-        Скачивается один ближайший кадр к `Date(utime)` в допуске ±60 секунд.
-        Паузы: 10–15 секунд между HTTP-запросами, 5–30 минут после 5–15 запросов.
-        Опрос экспорта — не чаще раза в минуту. Эти паузы могут занимать большую часть сессии.
-        Colab может завершить сессию; уже сохранённые результаты будут пропущены при продолжении.
-        Для одной папки состояния запускайте только одну сессию Colab одновременно.
+        В `REPO_REF` укажите ветку GitHub, из которой открыт ноутбук.
         """,
             "intro",
         ),
         cell(
             "code",
-            """
+            f"""
         from google.colab import drive
         drive.mount('/content/drive')
-        """,
-            "mount-drive",
-        ),
-        cell(
-            "code",
-            f"""
+
         import os
         import subprocess
         import sys
-        import zipfile
         from pathlib import Path
 
-        REPO_REF = {repo_ref!r}  # Ветка GitHub, из которой открыт ноутбук.
+        REPO_REF = {repo_ref!r}
         if not Path('/content/Polar-lights/.git').is_dir():
             subprocess.run([
                 'git', 'clone', '--depth', '1', '--branch', REPO_REF,
@@ -88,153 +63,58 @@ def make_notebook(repo_ref="Solar-disk-plotter"):
             sys.executable, '-m', 'pip', 'install', '-q',
             '-r', 'config/requirements-colab-aia.txt',
         ], check=True)
-        print('Репозиторий и зависимости готовы. При запросе Colab перезапустите среду и повторите ячейки.')
         """,
-            "install-code",
-        ),
-        cell(
-            "code",
-            """
-        # DRIVE_BASE заменяет локальный префикс files/; остальная структура та же.
-        DRIVE_BASE = Path('/content/drive/MyDrive')
-        DATA_DIR = DRIVE_BASE / 'solarmonitor' / 'data'
-        LEGACY_OUTPUT_DIR = DRIVE_BASE / 'Polar-lights/aia193'  # Прежняя папка: только для поиска готовых FITS
-        BOUNDARY_ZIP = DRIVE_BASE / 'coronal_hole_boundaries.zip'
-        STATE_SNAPSHOT = DRIVE_BASE / 'Polar-lights/state/jsoc-exports.sqlite'
-        # SQLite/WAL, блокировки и временные raw FITS работают на локальном диске Colab.
-        RUNTIME_ROOT = Path('/content/polar-aia-runtime')
-        TOLERANCE_SECONDS = 60
-        LIMIT = None  # Например, 1 для пробного запуска; None — все файлы.
-
-        if not Path('/content/drive/MyDrive').is_dir():
-            raise RuntimeError('Сначала подключите Google Drive')
-        DRIVE_BASE.mkdir(parents=True, exist_ok=True)
-        print('Границы:', DATA_DIR)
-        print('Результаты: рядом с каждым arm_ch_location_*.txt')
-        """,
-            "paths",
-        ),
-        cell(
-            "code",
-            """
-        # Распаковываем только отсутствующие файлы границ, не перезаписывая существующие.
-        # Архив можно не использовать, если границы уже лежат в DATA_DIR.
-        if BOUNDARY_ZIP.is_file():
-            added = 0
-            with zipfile.ZipFile(BOUNDARY_ZIP) as archive:
-                for info in archive.infolist():
-                    relative = Path(info.filename)
-                    if (info.is_dir() or relative.is_absolute() or '..' in relative.parts
-                            or not relative.name.startswith('arm_ch_location_')
-                            or relative.suffix != '.txt'):
-                        continue
-                    target = DATA_DIR / relative
-                    if target.exists():
-                        continue
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    temporary = target.with_suffix('.txt.part')
-                    with archive.open(info) as source, temporary.open('wb') as out:
-                        import shutil
-                        shutil.copyfileobj(source, out)
-                    temporary.replace(target)
-                    added += 1
-            print('Добавлено файлов границ:', added)
-        count = sum(1 for _ in DATA_DIR.rglob('arm_ch_location_*.txt'))
-        if count == 0:
-            raise FileNotFoundError(
-                f'Загрузите {BOUNDARY_ZIP.name} в {DRIVE_BASE} '
-                f'или разместите файлы arm_ch_location_*.txt в {DATA_DIR}'
-            )
-        print('Всего файлов границ:', count)
-        """,
-            "prepare-boundaries",
+            "setup",
         ),
         cell(
             "code",
             """
         import logging
         from datetime import UTC, datetime
+        from getpass import getpass
         from app.solar.coronal_hole_aia_downloader import CoronalHoleAIADownloader
+
+        DRIVE_BASE = Path('/content/drive/MyDrive')
+        DATA_DIR = DRIVE_BASE / 'solarmonitor' / 'data'
+        TOLERANCE_SECONDS = 60
+        LIMIT = None  # Например, 1 для одного файла; None — все файлы.
 
         log_dir = DRIVE_BASE / 'Polar-lights/logs'
         log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = log_dir / f'aia193_{datetime.now(UTC):%Y%m%d_%H%M%S}.log'
         logging.basicConfig(
             level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s',
-            handlers=[logging.StreamHandler(), logging.FileHandler(log_path, encoding='utf-8')],
+            handlers=[
+                logging.StreamHandler(),
+                logging.FileHandler(log_dir / f'aia193_{datetime.now(UTC):%Y%m%d_%H%M%S}.log', encoding='utf-8'),
+            ],
             force=True,
         )
 
-        def make_downloader():
-            return CoronalHoleAIADownloader(
-                root=RUNTIME_ROOT, tolerance_seconds=TOLERANCE_SECONDS,
-                legacy_output_dir=LEGACY_OUTPUT_DIR,
-                index_snapshot=STATE_SNAPSHOT, keep_raw=False,
-            )
-
-        # Нет запросов к JSOC. cached — готовые, planned — оставшиеся кадры.
-        with make_downloader() as downloader:
-            preview = downloader.download(data_dir=DATA_DIR, dry_run=True, limit=LIMIT)
-        print(preview)
-        print('Журнал:', log_path)
-        """,
-            "preview",
-        ),
-        cell(
-            "markdown",
-            """
-        Выполните следующую ячейку для загрузки. Email вводится скрыто и не записывается
-        в исходный текст ноутбука. Приватный SQLite-снимок содержит email и временные
-        ссылки JSOC; не публикуйте папку `state` вместе с результатами.
-        Для остановки нажмите Stop; сохранённое состояние будет использовано при продолжении.
-        При `submitting` с неизвестным Export ID автоматическая повторная отправка
-        запрещена: сначала требуется проверить заявку в JSOC (ограничение исходного клиента).
-        """,
-            "run-notes",
-        ),
-        cell(
-            "code",
-            """
-        from getpass import getpass
-
-        # Если все кадры готовы, email не требуется и JSOC-клиент не создаётся.
-        with make_downloader() as downloader:
-            check = downloader.download(data_dir=DATA_DIR, dry_run=True, limit=LIMIT)
-            if check['planned']:
-                email = getpass('Email, зарегистрированный в JSOC: ').strip()
-                try:
-                    result = downloader.download(
-                        email=email, data_dir=DATA_DIR, limit=LIMIT,
-                    )
-                except KeyboardInterrupt:
-                    print('Остановлено. Для продолжения выполните эту ячейку снова.')
-                else:
-                    print(result)
-                finally:
-                    del email
-            else:
-                print('Новых кадров для загрузки нет:', check)
+        email = getpass('Email, зарегистрированный в JSOC: ').strip()
+        try:
+            with CoronalHoleAIADownloader(
+                root='/content/polar-aia-runtime',
+                tolerance_seconds=TOLERANCE_SECONDS,
+                legacy_output_dir=DRIVE_BASE / 'Polar-lights/aia193',
+                index_snapshot=DRIVE_BASE / 'Polar-lights/state/jsoc-exports.sqlite',
+                keep_raw=False,
+            ) as downloader:
+                result = downloader.download(email=email, data_dir=DATA_DIR, limit=LIMIT)
+            print(result)
+        except KeyboardInterrupt:
+            print('Остановлено. Для продолжения запустите эту ячейку снова.')
+        finally:
+            del email
         """,
             "download",
         ),
         cell(
             "markdown",
             """
-        Не удаляйте `solarmonitor/data` и `Polar-lights/state` между сессиями.
-        Готовые FITS из прежней папки `aia193` или подпапки `aia` переиспользуются:
-        при загрузке создаётся копия рядом с файлом границ без обращения к JSOC.
-        Исходные копии остаются на месте. FITS и JSON проверяются по
-        SHA-256, времени и длине волны; одних имён файлов недостаточно.
-        Снимок SQLite обновляется после каждого изменения индекса, в том числе
-        перед отправкой экспорта и после получения Export ID. Рабочая БД остаётся
-        в `/content`, на Drive копируется согласованный backup через SQLite API.
-        После проверки FITS и записи JSON временный raw удаляется из `/content`,
-        чтобы не заполнять локальный диск Colab. Готовый FITS на Drive сохраняется.
-        Сохранение на смонтированный Drive зависит от доступности Drive и его синхронизации;
-        выполнение непосредственно в Colab нужно проверить в вашей учётной записи.
-
-        Справка: [подключение Drive в Colab](https://colab.research.google.com/notebooks/io.ipynb),
-        [SQLite WAL и сетевые файловые системы](https://www.sqlite.org/wal.html).
+        Паузы между HTTP-запросами и сохранение состояния экспорта действуют внутри загрузчика.
+        После обрыва сессии подключите тот же Drive и повторите запуск.
+        Папка `Polar-lights/state` содержит email и временные ссылки JSOC; храните её приватно.
+        Одновременно запускайте только одну сессию с этой папкой состояния.
         """,
             "resume",
         ),
