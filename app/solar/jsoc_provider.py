@@ -9,7 +9,7 @@ from filelock import FileLock
 
 from app.solar.jsoc_index import JSOCIndex
 from app.solar.jsoc_transport import DRMSClient, ExportUnavailable, JSOCTransportError
-from app.solar.sdo import JSOCSettings, SDOProduct
+from app.solar.sdo import JSOCSettings, SDOProduct, utc_datetime
 from app.storage.data_paths import DataPaths
 from app.storage.raw_retention import raw_operation
 from app.storage.sdo_storage import (
@@ -27,11 +27,13 @@ class JSOCError(RuntimeError):
 
 
 class JSOCProvider:
-    def __init__(self, root="files", product=None, settings=None, client=None):
+    def __init__(
+        self, root="files", product=None, settings=None, client=None, index=None
+    ):
         self.paths = DataPaths.from_root(root)
         self.product = product or SDOProduct()
         self.settings = settings or JSOCSettings()
-        self.index = JSOCIndex(self.paths)
+        self.index = index if index is not None else JSOCIndex(self.paths)
         self.storage = SDOImageStorage(self.paths)
         self._client = client
         self._owned_client = client is None
@@ -76,7 +78,7 @@ class JSOCProvider:
             )
         return None
 
-    def _raw(self, records):
+    def _raw(self, records, *, fits_only=False):
         folder = self.paths.raw_source(self.product.directory)
         for record in records:
             raw = folder / f"{record.identity(self.product)}.fits"
@@ -84,7 +86,7 @@ class JSOCProvider:
                 continue
             with raw_operation(folder, timeout=self.settings.lock_timeout) as operation:
                 try:
-                    return self._publish(record, raw, operation)
+                    return self._publish(record, raw, operation, fits_only=fits_only)
                 except SDOValidationError:
                     self._event("sdo_raw_invalid")
         return None
@@ -127,8 +129,15 @@ class JSOCProvider:
             raise SDOValidationError("FITS QUALITY is unsuitable")
 
     def get(self, target, *, email, tolerance_seconds=1800):
-        from app.solar.models import utc_datetime
+        return self._get(target, email=email, tolerance_seconds=tolerance_seconds)
 
+    def get_fits(self, target, *, email, tolerance_seconds=60):
+        """Retain and return one validated original FITS without producing HDF5."""
+        return self._get(
+            target, email=email, tolerance_seconds=tolerance_seconds, fits_only=True
+        )
+
+    def _get(self, target, *, email, tolerance_seconds, fits_only=False):
         target = utc_datetime(target)
         if not email or "@" not in email:
             raise ValueError("A registered JSOC email is required")
@@ -160,10 +169,10 @@ class JSOCProvider:
             timeout=self.settings.lock_timeout,
         ):
             records = candidates()
-            local = self._local(records)
+            local = None if fits_only else self._local(records)
             if local:
                 return local
-            recovered = self._raw(records)
+            recovered = self._raw(records, fits_only=fits_only)
             if recovered:
                 return recovered
             # Known records/raw/export state survive metadata TTL. Avoid another
@@ -193,16 +202,16 @@ class JSOCProvider:
                     "No suitable SDO observation within the requested tolerance"
                 )
             record = records[0]
-            return self._acquire(record, email)
+            return self._acquire(record, email, fits_only=fits_only)
 
-    def _acquire(self, record, email):
+    def _acquire(self, record, email, *, fits_only=False):
         identity = record.identity(self.product)
         folder = self.paths.raw_source(self.product.directory)
         raw = folder / f"{identity}.fits"
         with raw_operation(folder, timeout=self.settings.lock_timeout) as operation:
             if raw.is_file():
                 try:
-                    return self._publish(record, raw, operation)
+                    return self._publish(record, raw, operation, fits_only=fits_only)
                 except SDOValidationError:
                     self._event("sdo_raw_invalid")
                     # Retain failed quick/original for diagnosis; a new successful
@@ -218,7 +227,7 @@ class JSOCProvider:
             for method in methods:
                 try:
                     self._obtain(record, method, raw, email)
-                    return self._publish(record, raw, operation)
+                    return self._publish(record, raw, operation, fits_only=fits_only)
                 except (SDOValidationError, ExportUnavailable) as exc:
                     saved = self.index.latest_export(identity, method)
                     if saved:
@@ -232,13 +241,17 @@ class JSOCProvider:
                     self._event("jsoc_quick_fallback")
             raise JSOCError("No usable export")
 
-    def _publish(self, record, raw, operation):
+    def _publish(self, record, raw, operation, *, fits_only=False):
         solar_map, header = read_scientific_fits(raw)
         self._validate_record(solar_map, record)
         identity = record.identity(self.product)
         self.index.artifact_update(identity, raw_path=str(raw), status="downloaded")
         operation.remember(raw)
         self._event("sdo_validation")
+        if fits_only:
+            provenance = self._provenance(record, raw)
+            provenance["fits_path"] = provenance.pop("map_path")
+            return raw, provenance
         path = self.storage.write(self.product, record, solar_map, header)
         self.index.artifact_update(
             identity, map_path=str(path), checksum=sha256(path), status="published"

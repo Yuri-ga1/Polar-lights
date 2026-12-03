@@ -4,7 +4,6 @@ import random
 import time
 from datetime import timedelta
 from email.utils import parsedate_to_datetime
-from urllib.parse import urlsplit
 
 import requests
 from astropy.time import Time
@@ -40,14 +39,27 @@ class ExportUnavailable(RuntimeError):
 
 
 class DRMSClient:
-    def __init__(self, settings):
+    def __init__(self, settings, request_pacer=None):
         import drms
 
         self.settings = settings
         self.client = drms.Client()
         self.session = requests.Session()
         self.submissions = requests.Session()
-        retry = Retry(
+
+        class PacedRetry(Retry):
+            def sleep(self, response=None):
+                super().sleep(response)
+                if request_pacer is not None:
+                    request_pacer.wait()
+
+        class PacedAdapter(HTTPAdapter):
+            def send(self, *args, **kwargs):
+                if request_pacer is not None:
+                    request_pacer.wait()
+                return super().send(*args, **kwargs)
+
+        retry = PacedRetry(
             total=settings.retries - 1,
             backoff_factor=settings.backoff_seconds,
             backoff_jitter=0.5,
@@ -56,7 +68,8 @@ class DRMSClient:
             respect_retry_after_header=True,
         )
         for scheme in ("http://", "https://"):
-            self.session.mount(scheme, HTTPAdapter(max_retries=retry))
+            self.session.mount(scheme, PacedAdapter(max_retries=retry))
+            self.submissions.mount(scheme, PacedAdapter(max_retries=0))
         # drms 0.9.x's private adapter is isolated here and covered by an offline
         # contract test. Never patch module globals or log export URLs/emails.
         from types import SimpleNamespace

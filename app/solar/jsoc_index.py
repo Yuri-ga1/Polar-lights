@@ -1,19 +1,36 @@
 """Shared acquisition state, independent of users and the backend job queue."""
 
 import json
+import shutil
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from pathlib import Path
 
 from app.solar.sdo import SDORecord
+from app.storage.atomic import publish
 
 
 class JSOCIndex:
-    def __init__(self, paths):
+    def __init__(self, paths, *, snapshot_path=None):
         self.directory = paths.cache / "jsoc"
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = self.directory / "exports.sqlite"
-        with self.connect() as db:
+        self.snapshot_path = Path(snapshot_path) if snapshot_path else None
+        if (
+            not self.path.exists()
+            and self.snapshot_path
+            and self.snapshot_path.exists()
+        ):
+            temporary = self.path.with_suffix(".restore")
+            shutil.copyfile(self.snapshot_path, temporary)
+            with closing(sqlite3.connect(temporary)) as db:
+                if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise ValueError(
+                        "Invalid saved JSOC index; restore a valid snapshot"
+                    )
+            publish(temporary, self.path)
+        with self.connect(write=True) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS observations (
@@ -38,7 +55,7 @@ class JSOCIndex:
             """)
 
     @contextmanager
-    def connect(self):
+    def connect(self, *, write=False):
         db = sqlite3.connect(self.path, timeout=30)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
@@ -46,11 +63,27 @@ class JSOCIndex:
         try:
             with db:
                 yield db
+            if write and self.snapshot_path:
+                self._snapshot(db)
         finally:
             db.close()
 
+    def _snapshot(self, db):
+        """Publish a standalone backup; never run SQLite/WAL on mounted Drive."""
+        self.snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+        local = self.path.with_suffix(".backup")
+        remote = self.snapshot_path.with_suffix(".sqlite.part")
+        try:
+            with closing(sqlite3.connect(local)) as backup:
+                db.backup(backup)
+                backup.execute("PRAGMA journal_mode=DELETE")
+            shutil.copyfile(local, remote)
+            publish(remote, self.snapshot_path)
+        finally:
+            local.unlink(missing_ok=True)
+
     def remember(self, product, records, start, end, ttl):
-        with self.connect() as db:
+        with self.connect(write=True) as db:
             for record in records:
                 db.execute(
                     "INSERT OR IGNORE INTO observations VALUES (?,?,?,?,?,?)",
@@ -97,7 +130,7 @@ class JSOCIndex:
             return dict(row) if row else {}
 
     def artifact_update(self, identity, **fields):
-        with self.connect() as db:
+        with self.connect(write=True) as db:
             db.execute(
                 "INSERT OR IGNORE INTO local_artifacts(observation,status) VALUES (?,'known')",
                 (identity,),
@@ -119,7 +152,7 @@ class JSOCIndex:
             return dict(row) if row else None
 
     def reserve_export(self, identity, method, email):
-        with self.connect() as db:
+        with self.connect(write=True) as db:
             cursor = db.execute(
                 "INSERT INTO exports(method,email,status,created,checked) VALUES (?,?,'submitting',?,?)",
                 (method, email, time.time(), time.time()),
@@ -129,7 +162,7 @@ class JSOCIndex:
             return key
 
     def export_update(self, key, **fields):
-        with self.connect() as db:
+        with self.connect(write=True) as db:
             for field, value in fields.items():
                 if field not in (
                     "remote_id",

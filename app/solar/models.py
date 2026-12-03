@@ -1,19 +1,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from app.solar.sdo import JSOCSettings, SDOProduct
+from app.solar.sdo import JSOCSettings, SDOProduct, utc_datetime
 from app.visualization.plot_settings import DPI
 
-
-def utc_datetime(value: str | datetime) -> datetime:
-    """Interpret ISO dates/naive input as UTC; normalize offsets to UTC."""
-    if isinstance(value, str):
-        value = datetime.fromisoformat(value)
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+__all__ = [
+    "ActiveRegion",
+    "ProjectedRegion",
+    "SRSReport",
+    "SolarDiskConfig",
+    "SolarDiskData",
+    "utc_datetime",
+]
 
 
 @dataclass(frozen=True)

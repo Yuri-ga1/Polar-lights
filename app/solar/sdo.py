@@ -5,9 +5,16 @@ import json
 import math
 import re
 from dataclasses import dataclass
-from datetime import UTC
+from datetime import UTC, datetime
 
 from astropy.time import Time
+
+
+def utc_datetime(value: str | datetime) -> datetime:
+    """Interpret ISO dates/naive input as UTC; normalize offsets to UTC."""
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 def drms_time(value):
