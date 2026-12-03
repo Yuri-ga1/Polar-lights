@@ -53,6 +53,7 @@ class CoronalHoleAIADownloader:
         output_dir=None,
         index_snapshot=None,
         keep_raw=True,
+        legacy_output_dir=None,
     ):
         if not math.isfinite(tolerance_seconds) or tolerance_seconds <= 0:
             raise ValueError("tolerance_seconds must be finite and positive")
@@ -63,6 +64,9 @@ class CoronalHoleAIADownloader:
         self.output_dir = Path(output_dir).resolve() if output_dir else None
         self.index_snapshot = index_snapshot
         self.keep_raw = keep_raw
+        self.legacy_output_dir = (
+            Path(legacy_output_dir).resolve() if legacy_output_dir else None
+        )
 
     def __enter__(self):
         return self
@@ -108,18 +112,29 @@ class CoronalHoleAIADownloader:
             for source in paths[:limit] if limit else paths:
                 try:
                     target = boundary_time(source)
-                    day_dir = source.parent.parent
+                    destination_dir = source.parent
                     if self.output_dir is not None:
-                        day_dir = (
-                            self.output_dir / source.relative_to(data_dir).parent.parent
+                        destination_dir = (
+                            self.output_dir / source.relative_to(data_dir).parent
                         )
                     destination = (
-                        day_dir / "aia" / f"aia_lev1_{target:%Y%m%d_%H%M%S}_0193.fits"
+                        destination_dir / f"aia_lev1_{target:%Y%m%d_%H%M%S}_0193.fits"
                     )
                     metadata = destination.with_suffix(".json")
                     if self._cached(destination, metadata, target):
                         stats["cached"] += 1
                         logger.info("Cached: %s", destination)
+                        continue
+                    legacy = self._legacy_file(source, data_dir, destination, target)
+                    if legacy and not dry_run:
+                        self._copy_fits(legacy, destination)
+                        payload = json.loads(
+                            legacy.with_suffix(".json").read_text(encoding="utf-8")
+                        )
+                        payload["boundary_file"] = str(source)
+                        self._write_metadata(metadata, payload)
+                        stats["cached"] += 1
+                        logger.info("Reused local FITS: %s -> %s", legacy, destination)
                         continue
                     if dry_run:
                         stats["planned"] += 1
@@ -129,6 +144,10 @@ class CoronalHoleAIADownloader:
                             self.tolerance,
                             destination,
                         )
+                        if legacy:
+                            logger.info(
+                                "Will reuse existing FITS without JSOC: %s", legacy
+                            )
                         continue
                     raw, provenance = self._provider().get_fits(
                         target,
@@ -139,20 +158,7 @@ class CoronalHoleAIADownloader:
                     delta = (actual - target).total_seconds()
                     if abs(delta) > self.tolerance:
                         raise ValueError("Provider returned a frame outside tolerance")
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    partial = destination.with_suffix(".fits.part")
-                    try:
-                        partial.unlink(missing_ok=True)
-                        try:
-                            os.link(raw, partial)
-                        except OSError:
-                            shutil.copyfile(raw, partial)
-                        publish(partial, destination)
-                    finally:
-                        partial.unlink(missing_ok=True)
-                    checksum = sha256(raw)
-                    if sha256(destination) != checksum:
-                        raise OSError("Saved FITS differs from the validated download")
+                    checksum = self._copy_fits(raw, destination)
                     payload = {
                         **provenance,
                         "boundary_file": str(source),
@@ -181,6 +187,41 @@ class CoronalHoleAIADownloader:
                         "AIA acquisition failed for %s; retry on next run", source
                     )
         return stats
+
+    def _legacy_file(self, source, data_dir, destination, target):
+        candidates = [source.parent.parent / "aia" / destination.name]
+        for root in (self.legacy_output_dir, self.output_dir):
+            if root is not None:
+                candidates.append(
+                    root
+                    / source.relative_to(data_dir).parent.parent
+                    / "aia"
+                    / destination.name
+                )
+        for path in candidates:
+            if path != destination and self._cached(
+                path, path.with_suffix(".json"), target
+            ):
+                return path
+        return None
+
+    @staticmethod
+    def _copy_fits(source, destination):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        partial = destination.with_suffix(".fits.part")
+        try:
+            partial.unlink(missing_ok=True)
+            try:
+                os.link(source, partial)
+            except OSError:
+                shutil.copyfile(source, partial)
+            checksum = sha256(source)
+            if sha256(partial) != checksum:
+                raise OSError("Saved FITS differs from the validated download")
+            publish(partial, destination)
+            return checksum
+        finally:
+            partial.unlink(missing_ok=True)
 
     def _cached(self, path, metadata, target):
         if path.is_file() and not metadata.exists():

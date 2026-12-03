@@ -69,7 +69,8 @@ def make_notebook():
         3. Выполните предварительную проверку, затем ячейку скачивания и введите
            зарегистрированный в JSOC email.
 
-        FITS и JSON остаются в `Мой диск/Polar-lights/aia193/`, журнал — в
+        FITS и JSON сохраняются в той же папке, что и соответствующий файл границ:
+        `Мой диск/Polar-lights/boundaries/.../meta/`. Журнал — в
         `Polar-lights/logs/`, состояние экспорта — в `Polar-lights/state/`.
         При новой сессии подключите тот же диск и выполните ячейки заново.
         Готовые FITS проверяются локально **до создания JSOC-клиента**;
@@ -128,7 +129,7 @@ def make_notebook():
         # Меняйте эти пути только при необходимости.
         DRIVE_BASE = Path('/content/drive/MyDrive/Polar-lights')
         DATA_DIR = DRIVE_BASE / 'boundaries'
-        OUTPUT_DIR = DRIVE_BASE / 'aia193'
+        LEGACY_OUTPUT_DIR = DRIVE_BASE / 'aia193'  # Прежняя папка: только для поиска готовых FITS
         BOUNDARY_ZIP = DRIVE_BASE / 'coronal_hole_boundaries.zip'
         STATE_SNAPSHOT = DRIVE_BASE / 'state/jsoc-exports.sqlite'
         # SQLite/WAL, блокировки и временные raw FITS работают на локальном диске Colab.
@@ -140,9 +141,8 @@ def make_notebook():
             raise RuntimeError('Сначала подключите Google Drive')
         DRIVE_BASE.mkdir(parents=True, exist_ok=True)
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         print('Границы:', DATA_DIR)
-        print('Результаты:', OUTPUT_DIR)
+        print('Результаты: рядом с каждым arm_ch_location_*.txt')
         """,
             "paths",
         ),
@@ -200,7 +200,8 @@ def make_notebook():
         def make_downloader():
             return CoronalHoleAIADownloader(
                 root=RUNTIME_ROOT, tolerance_seconds=TOLERANCE_SECONDS,
-                output_dir=OUTPUT_DIR, index_snapshot=STATE_SNAPSHOT, keep_raw=False,
+                legacy_output_dir=LEGACY_OUTPUT_DIR,
+                index_snapshot=STATE_SNAPSHOT, keep_raw=False,
             )
 
         # Нет запросов к JSOC. cached — готовые, planned — оставшиеся кадры.
@@ -251,7 +252,10 @@ def make_notebook():
         cell(
             "markdown",
             """
-        Не удаляйте `aia193` и `state` между сессиями. FITS и JSON проверяются по
+        Не удаляйте `boundaries` и `state` между сессиями.
+        Готовые FITS из прежней папки `aia193` или подпапки `aia` переиспользуются:
+        при загрузке создаётся копия рядом с файлом границ без обращения к JSOC.
+        Исходные копии остаются на месте. FITS и JSON проверяются по
         SHA-256, времени и длине волны; одних имён файлов недостаточно.
         Снимок SQLite обновляется после каждого изменения индекса, в том числе
         перед отправкой экспорта и после получения Export ID. Рабочая БД остаётся
