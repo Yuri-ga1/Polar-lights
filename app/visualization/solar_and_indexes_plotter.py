@@ -10,6 +10,8 @@ import matplotlib.dates as mdates
 from app.pipeline.datetime_range import filter_dataframe_by_datetime_range, validate_datetime_range
 from app.visualization.plot_utils import *
 
+from app.logging_config import logged_stage, get_logger
+
 __all__ = {
     'plot_sw_symh_dst_kp'
 }
@@ -28,7 +30,7 @@ def _common_xlim_and_ticks(
         left, right = validate_datetime_range(start_datetime, end_datetime)
         xlim = (pd.Timestamp(left), pd.Timestamp(right))
         locator = mdates.AutoDateLocator(minticks=4, maxticks=9)
-        return xlim, locator, DateFormatter("%m-%d %H:%M")
+        return xlim, locator, DateFormatter("%H:%M\n%d %b")
 
     left = max(df["datetime"].min() for df in dfs)
     right = min(df["datetime"].max() for df in dfs)
@@ -38,15 +40,11 @@ def _common_xlim_and_ticks(
     day_ticks = pd.date_range(x_start, x_end + pd.Timedelta(days=1), freq=tick_freq)
     xlim = (x_start, x_end + pd.Timedelta(days=1) + pd.Timedelta(minutes=1))
 
-    return xlim, day_ticks, DateFormatter("%d")
+    return xlim, day_ticks, DateFormatter("%H:%M\n%d %b")
 
 
 def _style_x(ax: plt.Axes, xlim, day_ticks, formatter, show_xlabel: bool = False) -> None:
-    ax.set_xlim(*xlim)
-    if isinstance(day_ticks, mdates.DateLocator):
-        ax.xaxis.set_major_locator(day_ticks)
-    else:
-        ax.set_xticks(day_ticks)
+    set_time_ticks_with_end(ax, xlim, day_ticks)
     ax.xaxis.set_major_formatter(formatter)
     ax.tick_params(axis="x", pad=20, labelbottom=True)
     if show_xlabel:
@@ -97,6 +95,7 @@ def _plot_twin_auto(
     ax.legend(handles=l2 + l1, loc=legend_loc, fontsize=24)
 
 
+@logged_stage("plot", entry=True)
 def plot_sw_symh_dst_kp(
     sw_df: pd.DataFrame,
     dst_df: pd.DataFrame,
@@ -235,6 +234,7 @@ def plot_sw_symh_dst_kp(
 
     save_name = "SW_SYMH_DST_KP.png"
     fig.savefig(os.path.join(save_dir, save_name), bbox_inches="tight", pad_inches=0.15)
+    get_logger(__name__).info("Plot saved", extra={"event": "plot_saved", "context": {"path": os.path.join(save_dir, save_name)}})
 
     return fig
     

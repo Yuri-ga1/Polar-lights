@@ -9,6 +9,7 @@ from collections.abc import Sequence
 
 import matplotlib.pyplot as plt
 
+from app.logging_config import logged_stage
 from app.solar.models import SolarDiskConfig
 from app.solar.solar_processor import SolarProcessor
 from app.visualization.solar_disk_plotter import plot_solar_disk_on_ax
@@ -38,10 +39,14 @@ def _save(fig, configs, datasets):
         if len(datasets) == 1
         else {"panels": [data.metadata for data in datasets]}
     )
+    config.metadata_path.parent.mkdir(parents=True, exist_ok=True)
     config.metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-    logging.getLogger(__name__).info("Saved %s", path)
+    logging.getLogger(__name__).info(
+        "Plot saved", extra={"event": "plot_saved", "context": {"path": path}}
+    )
 
 
+@logged_stage("processing", entry=True)
 def build_solar_disks(configs: Sequence[SolarDiskConfig]):
     """Build 1 × N disks. First config sets output file/dpi; figsize is per panel."""
     if not configs:
@@ -63,6 +68,7 @@ def build_solar_disks(configs: Sequence[SolarDiskConfig]):
     return fig, axes
 
 
+@logged_stage("processing", entry=True)
 def build_solar_disk(config: SolarDiskConfig):
     """Return (Figure, WCSAxes), optionally saving PNG and a provenance JSON."""
     fig, axes = build_solar_disks([config])
@@ -71,6 +77,12 @@ def build_solar_disk(config: SolarDiskConfig):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--provider", choices=("helioviewer", "jsoc", "auto"), default="helioviewer"
+    )
+    parser.add_argument(
+        "--jsoc-email", help="Registered JSOC email (required for jsoc/auto)"
+    )
     parser.add_argument("--date", default="2026-01-20", help="UTC date, YYYY-MM-DD")
     parser.add_argument("--time", default="12:00:00", help="UTC time, HH:MM[:SS]")
     parser.add_argument("--max-time-delta-minutes", type=float, default=30)
@@ -84,8 +96,12 @@ def main():
     parser.add_argument("--plots-base-dir", default="results")
     parser.add_argument("--filename")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    from app.logging_config import configure_logging
+
+    configure_logging()
     config = SolarDiskConfig(
+        provider=args.provider,
+        jsoc_email=args.jsoc_email,
         requested_time=f"{args.date}T{args.time}Z",
         max_time_delta_minutes=args.max_time_delta_minutes,
         force_download=args.force_download,

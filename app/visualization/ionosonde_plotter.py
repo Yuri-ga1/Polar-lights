@@ -9,6 +9,8 @@ from app.pipeline.datetime_range import filter_dataframe_by_datetime_range, vali
 from app.visualization.plot_utils import auto_ylim_and_ticks, panel_labels, style_axes, align_ylabels
 from app.visualization.geo_utils import format_geo_coord
 
+from app.logging_config import logged_stage, get_logger
+
 
 def format_ionosonde_title(df: pd.DataFrame, value_label: str | None = None) -> str:
     station_code = df.attrs.get("station_code")
@@ -32,6 +34,7 @@ def format_ionosonde_title(df: pd.DataFrame, value_label: str | None = None) -> 
     return title
 
 
+@logged_stage("plot", entry=True)
 def plot_ionosonde_series_on_ax(
     ax: plt.Axes,
     df: pd.DataFrame,
@@ -120,6 +123,7 @@ def plot_ionosonde_series_on_ax(
         ax.legend(loc='upper right')
 
 
+@logged_stage("plot", entry=True)
 def plot_ionosonde(
     df: pd.DataFrame,
     save_dir: str = os.path.join("files", "graphs"),
@@ -181,16 +185,21 @@ def plot_ionosonde(
 
     if use_exact_range:
         locator = mdates.AutoDateLocator(minticks=4, maxticks=9)
-        formatter = DateFormatter("%m-%d %H:%M")
+        formatter = DateFormatter("%H:%M\n%d %b")
         for ax in axes:
             ax.set_xlim(pd.Timestamp(start_dt), pd.Timestamp(end_dt))
             ax.xaxis.set_major_locator(locator)
             ax.xaxis.set_major_formatter(formatter)
         axes[-1].set_xlabel("Date and time, UT", fontweight="bold")
     else:
+        day_start = pd.to_datetime(df["datetime"]).min().normalize()
+        hours = list(range(0, 25, 3))
         for ax in axes:
             ax.set_xlim(0, 24)
-            ax.set_xticks(list(range(0, 25, 3)))
+            ax.set_xticks(
+                hours,
+                [(day_start + pd.Timedelta(hours=h)).strftime("%H:%M\n%d %b") for h in hours],
+            )
         axes[-1].set_xlabel("Time, UT", fontweight="bold")
 
     fig.suptitle(format_ionosonde_title(df), fontweight="bold")
@@ -201,5 +210,6 @@ def plot_ionosonde(
     save_path = os.path.join(save_dir, "ionosonde.png")
 
     fig.savefig(save_path, bbox_inches="tight", pad_inches=0.12)
+    get_logger(__name__).info("Plot saved", extra={"event": "plot_saved", "context": {"path": save_path}})
 
     return fig

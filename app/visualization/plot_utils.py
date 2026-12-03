@@ -4,6 +4,7 @@ from typing import Iterable
 
 import cartopy.crs as ccrs
 import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
 import matplotlib.ticker as mticker
 from cartopy import feature
 from cartopy.mpl.gridliner import LATITUDE_FORMATTER, LONGITUDE_FORMATTER
@@ -94,6 +95,22 @@ def style_axes(ax):
     for spine in ax.spines.values():
         spine.set_color("gray")
     ax.grid(True)
+
+
+def set_time_ticks_with_end(ax, xlim, ticks) -> None:
+    """Include the exact right boundary without crowding the preceding tick."""
+    left, right = mdates.date2num(xlim)
+    if isinstance(ticks, mdates.DateLocator):
+        values = ticks.tick_values(*xlim)
+    else:
+        values = mdates.date2num(ticks)
+    values = np.unique(values)
+    spacing = np.median(np.diff(values)) if len(values) > 1 else right - left
+    values = values[(values >= left) & (values < right)]
+    if len(values) and right - values[-1] < spacing / 2:
+        values = values[:-1]
+    ax.set_xticks(np.append(values, right))
+    ax.set_xlim(*xlim)
 
 def kp_colors(kp_values: pd.Series) -> list[str]:
     colors: list[str] = []
@@ -339,6 +356,7 @@ def plot_timeseries_on_ax(
     y = pd.to_numeric(df[value_col], errors="coerce")
 
     ax.plot(x, y, color=color, linewidth=linewidth)
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M\n%d %b"))
     ax.grid(True, alpha=0.3)
     if title:
         ax.set_title(title)

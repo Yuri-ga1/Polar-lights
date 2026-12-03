@@ -9,6 +9,8 @@ import matplotlib.dates as mdates
 from app.pipeline.datetime_range import filter_dataframe_by_datetime_range, validate_datetime_range
 from app.visualization.plot_utils import *
 
+from app.logging_config import logged_stage, get_logger
+
 def _format_month_title(start: pd.Timestamp, end: pd.Timestamp) -> str:
     start = pd.to_datetime(start)
     end = pd.to_datetime(end)
@@ -21,6 +23,7 @@ def _format_month_title(start: pd.Timestamp, end: pd.Timestamp) -> str:
 
     return f"{start.strftime('%B %Y')}–{end.strftime('%B %Y')}"
 
+@logged_stage("plot", entry=True)
 def plot_cosmic_ray_variations(
     cr_df: pd.DataFrame,
     kp_df: pd.DataFrame,
@@ -31,8 +34,8 @@ def plot_cosmic_ray_variations(
     end_datetime: str | None = None,
 ):
     labels_count = len(stations)
-    labels = panel_labels(labels_count)
-    formatter = DateFormatter("%d")
+    labels = panel_labels(labels_count + 1)
+    formatter = DateFormatter("%H:%M\n%d %b")
 
     cr_df = cr_df.copy()
     kp_df = kp_df.copy()
@@ -53,12 +56,18 @@ def plot_cosmic_ray_variations(
         if kp_df is None or kp_df.empty:
             raise ValueError("Kp data has no points in the selected datetime range.")
 
-    fig, axes = plt.subplots(labels_count+1, 1, figsize=(18, 16), sharex=True)
+    fig, axes = plt.subplots(
+        labels_count + 1,
+        1,
+        figsize=(18, max(8, 4 * (labels_count + 1))),
+        sharex=True,
+        layout="constrained",
+    )
 
     if use_exact_range:
         xlim = (pd.Timestamp(start_dt), pd.Timestamp(end_dt))
         ticks = mdates.AutoDateLocator(minticks=4, maxticks=9)
-        formatter = DateFormatter("%m-%d %H:%M")
+        formatter = DateFormatter("%H:%M\n%d %b")
         title_start = pd.Timestamp(start_dt)
         title_end = pd.Timestamp(end_dt)
     else:
@@ -80,11 +89,7 @@ def plot_cosmic_ray_variations(
         ax.set_yticks(yt)
 
         ax.xaxis.set_major_formatter(formatter)
-        ax.set_xlim(xlim[0], xlim[1])
-        if isinstance(ticks, mdates.DateLocator):
-            ax.xaxis.set_major_locator(ticks)
-        else:
-            ax.set_xticks(ticks)
+        set_time_ticks_with_end(ax, xlim, ticks)
 
         ax.tick_params(axis="x", pad=20, labelbottom=True)
         style_axes(ax)
@@ -98,22 +103,18 @@ def plot_cosmic_ray_variations(
     plot_kp_bars(ax=ax_kp, kp_df=kp_df, set_xlabel=True)
 
     ax_kp.xaxis.set_major_formatter(formatter)
-    ax_kp.set_xlim(xlim[0], xlim[1])
-    if isinstance(ticks, mdates.DateLocator):
-        ax_kp.xaxis.set_major_locator(ticks)
-    else:
-        ax_kp.set_xticks(ticks)
+    set_time_ticks_with_end(ax_kp, xlim, ticks)
     ax_kp.tick_params(axis="x", pad=20)
     style_axes(ax_kp)
     ax_kp.set_title(labels[-1], loc="left", x=0.0125, y=0.75, weight="bold")
 
 
-    fig.suptitle(_format_month_title(title_start, title_end), fontsize=30, y=0.995)
-    align_ylabels(axes, left_x=-0.055)
-    fig.subplots_adjust(hspace=0.5, top=0.97, bottom=0.08, left=0.1, right=0.97)
+    fig.suptitle(_format_month_title(title_start, title_end), fontsize=30)
+    fig.align_ylabels(axes)
 
     os.makedirs(save_dir, exist_ok=True)
     save_path = os.path.join(save_dir, "Cosmic_Ray.png")
 
-    fig.savefig(save_path)
+    fig.savefig(save_path, bbox_inches="tight", pad_inches=0.12)
+    get_logger(__name__).info("Plot saved", extra={"event": "plot_saved", "context": {"path": save_path}})
     return fig

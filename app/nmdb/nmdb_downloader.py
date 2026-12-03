@@ -11,6 +11,11 @@ import requests
 
 from app.base_classes.base_downloader import BaseDownloader
 
+from app.logging_config import get_logger, logged_stage
+from app.storage.raw_retention import raw_locked
+
+logger = get_logger(__name__)
+
 
 class NmdbDownloader(BaseDownloader):
     """Загрузчик данных космических лучей из NMDB.
@@ -123,13 +128,15 @@ class NmdbDownloader(BaseDownloader):
             station_metadata = self._download_station_metadata()
 
             if not station_metadata:
-                print("NMDB station metadata warning: no station metadata parsed")
+                logger.warning("NMDB station metadata warning: no station metadata parsed", extra={"event": "data_quality_warning"})
                 return
 
             self._save_station_metadata(station_metadata)
         except Exception as exc:
-            print(f"NMDB station metadata warning: {exc}")
+            logger.warning(f"NMDB station metadata warning: {exc}", extra={"event": "data_quality_warning"})
 
+    @logged_stage("download", entry=False)
+    @raw_locked
     def download(
         self,
         start: Union[str, datetime],
@@ -213,7 +220,7 @@ class NmdbDownloader(BaseDownloader):
 
         existing_file = self._get_existing_file(filename)
         if existing_file:
-            self._ensure_station_metadata_file()
+            logger.info("Using cached NMDB file: %s", existing_file, extra={"event": "cache_hit"})
             return existing_file
 
         try:

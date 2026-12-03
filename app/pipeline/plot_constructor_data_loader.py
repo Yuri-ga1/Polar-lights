@@ -32,15 +32,19 @@ from app.visualization.keogram_plotter import (
     build_keogram_matrix_from_slices,
     resolve_keogram_times,
 )
+from app.pipeline.keogram_coordinates import convert_keogram_slices_to_magnetic
 
 from app.ionosonde.ionosonde_downloader import IonosondeDownloader
 from app.ionosonde.ionosonde_processor import IonosondeProcessor
 
-from app.nmdb.nmdb_downloader import NmdbDownloader
 from app.nmdb.nmdb_processor import NmdbProcessor
 
-from app.omni.omni_downloader import OmniDownloader
-from app.omni.omni_processor import OmniProcessor
+from app.pipeline.space_weather_pipeline import SpaceWeatherPaths, _retrieve_omni
+from app.storage.data_paths import DataPaths
+
+from app.logging_config import get_logger, logged_stage
+
+logger = get_logger(__name__)
 
 
 @dataclass
@@ -64,9 +68,9 @@ class PlotConstructorDataLoader:
         self.primary_date_str = self.start_dt.strftime("%Y-%m-%d")
         self.download_dates = self._resolve_daily_dates(self.start_dt, self.end_dt)
 
-        parents_dir = Path.cwd().parent
-        download_dir = parents_dir / config.base_dir
-        self.date_dir = os.path.join(download_dir, self.primary_date_str)
+        self.paths = DataPaths.from_root(config.base_dir)
+        # Kept as a compatibility alias for helper code; it is never date based.
+        self.date_dir = str(self.paths.root)
 
     @staticmethod
     def _parse_datetime(value: str) -> datetime:
@@ -82,7 +86,7 @@ class PlotConstructorDataLoader:
             f"Unsupported datetime format: {value}. "
             "Use YYYY-MM-DD or YYYY-MM-DD HH:MM:SS"
         )
-    
+
     @classmethod
     def _parse_plot_time(cls, value: Any) -> datetime:
         if isinstance(value, datetime):
@@ -186,7 +190,9 @@ class PlotConstructorDataLoader:
         return any(self._normalize(name) in requested for name in names)
 
     @classmethod
-    def _merge_plot_params(cls, plots: list[str | dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def _merge_plot_params(
+        cls, plots: list[str | dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
         merged: dict[str, dict[str, Any]] = {}
 
         for item in plots:
@@ -206,9 +212,9 @@ class PlotConstructorDataLoader:
         try:
             return fn()
         except Exception as exc:
-            print(f"Download warning: {exc}")
+            logger.warning(f"Download warning: {exc}", extra={"event": "data_quality_warning"})
             return None
-        
+
     @classmethod
     def _collect_group_fields(cls, plots: list[str | dict[str, Any]]) -> set[str]:
         fields: set[str] = set()
@@ -225,7 +231,7 @@ class PlotConstructorDataLoader:
                     fields.add(cls._normalize(str(field)))
 
         return fields
-    
+
     def _filter_by_datetime_range(self, df: pd.DataFrame | None) -> pd.DataFrame | None:
         if df is None or df.empty:
             return df
@@ -246,8 +252,7 @@ class PlotConstructorDataLoader:
         return SimurgClient(email=resolved_email)
 
     def _load_kp(self):
-        out_dir = os.path.join(self.date_dir, "kp")
-        os.makedirs(out_dir, exist_ok=True)
+        out_dir = str(self.paths.raw_source("kp"))
 
         for date_str in self.download_dates:
             self._safe_download(
@@ -261,8 +266,7 @@ class PlotConstructorDataLoader:
         return self._filter_by_datetime_range(kp_df)
 
     def _load_dst(self):
-        out_dir = os.path.join(self.date_dir, "kyoto")
-        os.makedirs(out_dir, exist_ok=True)
+        out_dir = str(self.paths.raw_source("kyoto"))
 
         for date_str in self.download_dates:
             self._safe_download(
@@ -274,13 +278,12 @@ class PlotConstructorDataLoader:
     def _load_roti(self, params: dict[str, Any] | None = None):
         params = params or {}
         requested_times = self._resolve_requested_times(params)
-        out_dir = os.path.join(self.date_dir, "simurg")
-        os.makedirs(out_dir, exist_ok=True)
+        out_dir = str(self.paths.map_dir("roti"))
 
         # Search all local SIMuRG directories first.  The directory date is
         # not authoritative: a three-day result is named by its first day and
         # may have been cached while constructing a neighbouring date.
-        local_root = Path(self.date_dir).parent
+        local_root = self.paths.map_dir("roti")
         processor = SimurgProcessor(folder_path=local_root)
         required_times = requested_times or self._range_times_for_roti()
         selected_files, missing_times = self._select_roti_files(
@@ -291,7 +294,7 @@ class PlotConstructorDataLoader:
         if missing_times:
             client = self._simurg_client(params.get("email"))
             if client is None:
-                print("SIMURG email is missing, skip ROTI download")
+                logger.warning("SIMURG email is missing, skip ROTI download", extra={"event": "data_quality_warning"})
                 return processor.load_files(
                     selected_files,
                     times=requested_times or None,
@@ -306,13 +309,18 @@ class PlotConstructorDataLoader:
             while missing_times:
                 request_date = min(missing_times).date() + timedelta(days=1)
                 files_before = set(processor.local_files(DataProduct.ROTI))
-                self._safe_download(lambda d=request_date: downloader.download(d.isoformat()))
+                self._safe_download(
+                    lambda d=request_date: downloader.download(d.isoformat())
+                )
                 files_after = processor.local_files(DataProduct.ROTI)
                 selected_files, updated_missing_times = self._select_roti_files(
                     files_after,
                     required_times,
                 )
-                if set(files_after) == files_before and updated_missing_times == missing_times:
+                if (
+                    set(files_after) == files_before
+                    and updated_missing_times == missing_times
+                ):
                     break
                 missing_times = updated_missing_times
                 if not missing_times:
@@ -344,8 +352,7 @@ class PlotConstructorDataLoader:
         for path in file_paths:
             keys = SimurgProcessor._file_time_keys(path)
             available = {
-                SimurgProcessor._parse_time(key).replace(tzinfo=None)
-                for key in keys
+                SimurgProcessor._parse_time(key).replace(tzinfo=None) for key in keys
             }
             covered = set(required_times) & available
             if covered:
@@ -354,7 +361,9 @@ class PlotConstructorDataLoader:
         required = set(required_times)
         candidates = sorted(coverage.items(), key=lambda item: str(item[0]))
         coverers = {
-            value: [idx for idx, (_, covered) in enumerate(candidates) if value in covered]
+            value: [
+                idx for idx, (_, covered) in enumerate(candidates) if value in covered
+            ]
             for value in required
         }
         remaining = required.copy()
@@ -388,11 +397,10 @@ class PlotConstructorDataLoader:
 
         client = self._simurg_client(params.get("email"))
         if client is None:
-            print("SIMURG email is missing, skip ROTI keogram download")
+            logger.warning("SIMURG email is missing, skip ROTI keogram download", extra={"event": "data_quality_warning"})
             return None
 
-        out_dir = os.path.join(self.date_dir, "simurg")
-        os.makedirs(out_dir, exist_ok=True)
+        out_dir = str(self.paths.map_dir("roti"))
 
         self._safe_download(
             lambda: RotiDownloader(client=client, out_dir=out_dir).download(
@@ -412,7 +420,9 @@ class PlotConstructorDataLoader:
             colorbar_label=params.get("colorbar_label", KeogramConfig.colorbar_label),
         )
 
-        target_date = datetime.strptime(self.primary_date_str, "%Y-%m-%d").date() - timedelta(days=1)
+        target_date = datetime.strptime(
+            self.primary_date_str, "%Y-%m-%d"
+        ).date() - timedelta(days=1)
         processor = SimurgProcessor(folder_path=out_dir)
         available_times = processor.available_times(
             target_date,
@@ -421,16 +431,24 @@ class PlotConstructorDataLoader:
         if not available_times:
             return None
 
-        day_start = self.start_dt
-        day_finish = self.end_dt
-        keogram_times = resolve_keogram_times(available_times, day_start, day_finish, cfg)
+        day_start, day_finish = self._resolve_keogram_datetime_range(params)
+        keogram_times = resolve_keogram_times(
+            available_times, day_start, day_finish, cfg
+        )
+
+        time_slices = processor.iter_slices(
+            target_date,
+            product_type=DataProduct.ROTI,
+            times=keogram_times,
+        )
+        magnetic_coordinates = params.get("magnetic_coordinates", False)
+        if not isinstance(magnetic_coordinates, bool):
+            raise ValueError("Keogram magnetic_coordinates must be True or False.")
+        if magnetic_coordinates:
+            time_slices = convert_keogram_slices_to_magnetic(time_slices)
 
         matrix, times, lat_centers = build_keogram_matrix_from_slices(
-            time_slices=processor.iter_slices(
-                target_date,
-                product_type=DataProduct.ROTI,
-                times=keogram_times,
-            ),
+            time_slices=time_slices,
             available_times=available_times,
             day_start=day_start,
             day_finish=day_finish,
@@ -444,23 +462,38 @@ class PlotConstructorDataLoader:
             cfg=cfg,
         )
 
+    def _resolve_keogram_datetime_range(
+        self, params: dict[str, Any]
+    ) -> tuple[datetime, datetime]:
+        """Get a per-keogram range, falling back to the constructor range."""
+        raw_start = params.get("date_start", self.start_dt)
+        raw_finish = params.get("date_end", self.end_dt)
+        day_start = self._parse_plot_time(raw_start)
+        day_finish = self._parse_plot_time(raw_finish)
+
+        if day_finish < day_start:
+            raise ValueError(
+                "Keogram date_end must be greater than or equal to date_start."
+            )
+        return day_start, day_finish
+
     def _load_adjusted_tec(self, params: dict[str, Any] | None = None):
         params = params or {}
 
         client = self._simurg_client(params.get("email"))
         if client is None:
-            print("SIMURG email is missing, skip adjusted TEC download")
+            logger.warning("SIMURG email is missing, skip adjusted TEC download", extra={"event": "data_quality_warning"})
             return None
 
-        out_dir = os.path.join(self.date_dir, "simurg")
-        os.makedirs(out_dir, exist_ok=True)
+        out_dir = str(self.paths.map_dir("tec_adjusted"))
 
         processor = SimurgProcessor(folder_path=out_dir)
 
         requested_times = self._resolve_requested_times(params)
-        dates = sorted({
-            value.strftime("%Y-%m-%d") for value in requested_times
-        }) or self.download_dates
+        dates = (
+            sorted({value.strftime("%Y-%m-%d") for value in requested_times})
+            or self.download_dates
+        )
 
         loaded: dict[datetime, Any] = {}
         downloader = AdjustedTecDownloader(client=client, out_dir=out_dir)
@@ -472,12 +505,13 @@ class PlotConstructorDataLoader:
             )
 
             if cached_file is not None:
-                print(f"Using cached SIMuRG adjusted TEC file: {cached_file}")
+                logger.info(f"Using cached SIMuRG adjusted TEC file: {cached_file}", extra={"event": "cache_hit"})
             else:
                 self._safe_download(lambda d=date_str: downloader.download(d))
 
             day_times = [
-                value for value in requested_times
+                value
+                for value in requested_times
                 if value.strftime("%Y-%m-%d") == date_str
             ] or None
             day_data = processor.load(
@@ -494,11 +528,13 @@ class PlotConstructorDataLoader:
         params = params or {}
         product_type = str(params.get("product_type", "uqrg")).lower()
 
-        out_dir = os.path.join(self.date_dir, "gim")
-        os.makedirs(out_dir, exist_ok=True)
+        out_dir = str(self.paths.raw_source("gim"))
 
         requested_times = self._resolve_requested_times(params)
-        dates = sorted({value.strftime("%Y-%m-%d") for value in requested_times}) or self.download_dates
+        dates = (
+            sorted({value.strftime("%Y-%m-%d") for value in requested_times})
+            or self.download_dates
+        )
 
         for date_str in dates:
             self._safe_download(
@@ -519,12 +555,16 @@ class PlotConstructorDataLoader:
     def _load_ionosonde(self, params: dict[str, Any] | None = None):
         params = params or {}
         code = params.get("code")
-        station = None if code is None else (code[0] if isinstance(code, list) else code)
+        station = (
+            None if code is None else (code[0] if isinstance(code, list) else code)
+        )
 
-        out_dir = os.path.join(self.date_dir, "ionosonde")
-        os.makedirs(out_dir, exist_ok=True)
+        out_dir = str(self.paths.raw_source("giro"))
 
-        IonosondeDownloader(out_dir=out_dir).download(
+        IonosondeDownloader(
+            out_dir=out_dir,
+            allow_insecure_ssl=params.get("allow_insecure_ssl", False),
+        ).download(
             target_date=self.primary_date_str,
             station=station,
         )
@@ -535,48 +575,36 @@ class PlotConstructorDataLoader:
         )
 
     def _load_cosmic_ray(self, params: dict[str, Any] | None = None):
-        out_dir = os.path.join(self.date_dir, "nmdb")
-        os.makedirs(out_dir, exist_ok=True)
+        out_dir = str(self.paths.raw_source("nmdb"))
 
         target_date = datetime.strptime(self.primary_date_str, "%Y-%m-%d")
         start_date = target_date - timedelta(days=15)
         end_date = target_date + timedelta(days=15)
 
-        NmdbDownloader(out_dir=out_dir).download(
-            start=start_date,
-            end=end_date,
-            stations=None,
+        return NmdbProcessor(folder_path=out_dir).load_range(
+            self.paths.processed_file("nmdb"), start_date, end_date,
         )
 
-        return NmdbProcessor(folder_path=out_dir).load(self.primary_date_str)
-
     def _load_omni(self):
-        out_dir = os.path.join(self.date_dir, "omni")
-        os.makedirs(out_dir, exist_ok=True)
+        return _retrieve_omni(
+            SpaceWeatherPaths.from_base(str(self.paths.root)),
+            pd.Timestamp(self.start_dt),
+            pd.Timestamp(self.end_dt),
+        )
 
-        for date_str in self.download_dates:
-            self._safe_download(
-                lambda d=date_str: OmniDownloader(out_dir=out_dir).download(d)
-            )
-
-        return OmniProcessor(folder_path=out_dir).load(self.primary_date_str)
-
-    def _aurora_stub(self, date_str: str | None = None, params: dict[str, Any] | None = None) -> pd.DataFrame:
+    def _aurora_stub(
+        self, date_str: str | None = None, params: dict[str, Any] | None = None
+    ) -> pd.DataFrame:
         """
         Load aurora observations for the full constructor date range.
 
         For PlotConstructor we need all complete calendar days included in
         DATE_START — DATE_END, not only the first date.
         """
-        out_dir = os.path.join(self.date_dir, "aurora")
-        os.makedirs(out_dir, exist_ok=True)
+        out_dir = str(self.paths.raw_source("aurora"))
 
         params = params or {}
-        source = str(params.get("source", "aurorasaurus")).lower()
-        if source not in {"aurorasaurus", "spaceweatherlive"}:
-            raise ValueError("Aurora observation source must be 'aurorasaurus' or 'spaceweatherlive'.")
-        csv_name = "aurora_data.csv" if source == "aurorasaurus" else "spaceweatherlive_aurora_data.csv"
-        csv_path = os.path.join(out_dir, csv_name)
+        csv_path = str(self.paths.processed_file("aurora_data"))
 
         expected_columns = [
             "date",
@@ -603,7 +631,9 @@ class PlotConstructorDataLoader:
 
             df = df[expected_columns].copy()
 
-            df["date"] = pd.to_datetime(df["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+            df["date"] = pd.to_datetime(df["date"], errors="coerce").dt.strftime(
+                "%Y-%m-%d"
+            )
             df["time"] = df["time"].fillna("").astype(str)
 
             df["lat"] = pd.to_numeric(df["lat"], errors="coerce")
@@ -639,28 +669,30 @@ class PlotConstructorDataLoader:
             if not os.path.exists(csv_path):
                 return False
             cached = pd.read_csv(csv_path, usecols=["date"])
-            return target_date in pd.to_datetime(cached["date"], errors="coerce").dt.strftime("%Y-%m-%d").values
+            return (
+                target_date
+                in pd.to_datetime(cached["date"], errors="coerce")
+                .dt.strftime("%Y-%m-%d")
+                .values
+            )
 
         all_rows: list[dict[str, Any]] = []
 
         for current_date_str in self.download_dates:
             target_date = datetime.strptime(current_date_str, "%Y-%m-%d").date()
 
-            if source == "aurorasaurus":
-                rows = self._safe_download(
+            if not has_cached_date(current_date_str):
+                for provider in (
                     lambda d=target_date: fetch_and_process_aurorasaurus(
                         d, csv_path, download_dir=out_dir, auto_download=True
-                    ) if not has_cached_date(d.strftime("%Y-%m-%d")) else []
-                )
-            else:
-                rows = self._safe_download(
+                    ),
                     lambda d=target_date: self._fetch_spaceweatherlive_for_constructor(
                         d, csv_path, out_dir
-                    ) if not has_cached_date(d.strftime("%Y-%m-%d")) else []
-                )
-
-            if rows:
-                all_rows.extend(rows)
+                    ),
+                ):
+                    rows = self._safe_download(provider)
+                    if rows:
+                        all_rows.extend(rows)
 
         if all_rows:
             return normalize_observations_df(pd.DataFrame(all_rows))
@@ -668,15 +700,19 @@ class PlotConstructorDataLoader:
         if os.path.exists(csv_path):
             return normalize_observations_df(pd.read_csv(csv_path))
 
-        print(
+        logger.warning(
             "No aurora observations found for date range: "
             f"{self.download_dates[0]} — {self.download_dates[-1]}"
-        )
+        , extra={"event": "data_quality_warning"})
         return empty_observations_df()
 
     @staticmethod
-    def _fetch_spaceweatherlive_for_constructor(day: date, csv_path: str, out_dir: str) -> list[dict[str, Any]]:
-        storage = ObservationHDF5Storage(os.path.join(out_dir, "spaceweather_observations.h5"))
+    def _fetch_spaceweatherlive_for_constructor(
+        day: date, csv_path: str, out_dir: str
+    ) -> list[dict[str, Any]]:
+        storage = ObservationHDF5Storage(
+            os.path.join(out_dir, "spaceweather_observations.h5")
+        )
         finder = ObservationLinksFinder()
         parser = ObservationParser()
         processor = ObservationProcessor(save_path=csv_path)
@@ -686,23 +722,25 @@ class PlotConstructorDataLoader:
             rows = []
             for link in links:
                 try:
-                    row = processor.process(parser.parse(link))
+                    row = processor.process(parser.parse(link), persist=False)
                 except (RuntimeError, ValueError, KeyError) as exc:
-                    print(
-                        f"SpaceWeatherLive: stopping observation downloads after "
-                        f"failure at {link}: {exc}. Using observations received "
-                        f"for {day.isoformat()}."
-                    )
-                    break
+                    logger.warning(
+                        f"SpaceWeatherLive: skipping malformed observation at {link}: {exc}"
+                    , extra={"event": "data_quality_warning"})
+                    continue
                 if row.get("date") == day.isoformat():
+                    processor.to_csv(row)
                     rows.append(row)
             return rows
         finally:
             finder.close()
 
-    def load_for_requested_plots(self, plots: list[str | dict[str, Any]]) -> dict[str, Any]:
+    @logged_stage("pipeline", entry=True)
+    def load_for_requested_plots(
+        self, plots: list[str | dict[str, Any]]
+    ) -> dict[str, Any]:
         self._validate_map_times_in_range(plots)
-        
+
         names = {
             self._normalize(item if isinstance(item, str) else item.get("name", ""))
             for item in plots
@@ -726,8 +764,7 @@ class PlotConstructorDataLoader:
 
         if self._contains(names, "adjusted tec", "tec adjusted"):
             results["Adjusted TEC"] = self._load_adjusted_tec(
-                params_by_plot.get("adjusted tec")
-                or params_by_plot.get("tec adjusted")
+                params_by_plot.get("adjusted tec") or params_by_plot.get("tec adjusted")
             )
 
         if self._contains(names, "gim"):
@@ -744,8 +781,7 @@ class PlotConstructorDataLoader:
 
         if self._contains(names, "cosmic ray", "cosmic rays", "cosmic"):
             results["Cosmic Ray"] = self._load_cosmic_ray(
-                params_by_plot.get("cosmic ray")
-                or params_by_plot.get("cosmic rays")
+                params_by_plot.get("cosmic ray") or params_by_plot.get("cosmic rays")
             )
 
         if self._contains(names, "omni"):
