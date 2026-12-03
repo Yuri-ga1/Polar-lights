@@ -28,12 +28,14 @@ def make_notebook(repo_ref="Solar-disk-plotter"):
         cell(
             "markdown",
             """
-        # AIA 193 Å для границ корональных дыр
+        # AIA Synoptic 193 Å для границ корональных дыр
 
         Выполните две ячейки: настройку окружения, затем загрузку.
         `files/` заменяется на `/content/drive/MyDrive/`; остальная структура та же.
         На Google Drive сохраняется только FITS рядом с соответствующим `arm_ch_location_*.txt`.
         Готовый FITS проверяется при обработке его файла границ и повторно не скачивается.
+        Источник: `https://jsoc1.stanford.edu/data/aia/synoptic/`.
+        Это готовые FITS 1024×1024 уровня 1.5 с шагом 2 минуты; email и экспорт JSOC не нужны.
 
         В `REPO_REF` укажите ветку GitHub, из которой открыт ноутбук.
         """,
@@ -78,7 +80,6 @@ def make_notebook(repo_ref="Solar-disk-plotter"):
             "code",
             """
         import logging
-        from getpass import getpass
         from app.solar.coronal_hole_aia_downloader import CoronalHoleAIADownloader
 
         DATA_DIR = Path('/content/drive/MyDrive/solarmonitor/data/2026')
@@ -90,17 +91,14 @@ def make_notebook(repo_ref="Solar-disk-plotter"):
             handlers=[logging.StreamHandler(sys.stdout)], force=True,
         )
 
-        email = getpass('Email, зарегистрированный в JSOC: ').strip()
         try:
             with CoronalHoleAIADownloader(
                 tolerance_seconds=TOLERANCE_SECONDS,
             ) as downloader:
-                result = downloader.download(email=email, data_dir=DATA_DIR, limit=LIMIT)
-            print(f"Сохранено FITS: {result['downloaded']}; уже есть: {result['cached']}; ошибок: {result['errors']}")
+                result = downloader.download(data_dir=DATA_DIR, limit=LIMIT)
+            print(f"Сохранено FITS: {result['downloaded']}; уже есть: {result['cached']}; нет кадра: {result['missing']}; ошибок: {result['errors']}")
         except KeyboardInterrupt:
             print('Остановлено. Для продолжения запустите эту ячейку снова.')
-        finally:
-            del email
         """,
             "download",
         ),
@@ -110,7 +108,7 @@ def make_notebook(repo_ref="Solar-disk-plotter"):
         Паузы между запросами сохранены. Сообщение о паузе не означает, что FITS уже сохранён.
         Дождитесь строки `СОХРАНЁН:` — в ней указан полный путь файла.
         Служебные файлы используются только во временной среде Colab и удаляются при завершении.
-        После обрыва сессии готовые FITS пропускаются; незавершённый экспорт может быть запрошен заново.
+        После обрыва сессии готовые FITS пропускаются. Сохраняются исходные имена `AIA..._0193.fits`.
         """,
             "resume",
         ),

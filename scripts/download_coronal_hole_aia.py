@@ -1,10 +1,9 @@
-"""Download one JSOC AIA 193 FITS near each local coronal-hole observation."""
+"""Download one AIA Synoptic 193 FITS near each local coronal-hole observation."""
 
 from __future__ import annotations
 
 import argparse
 import logging
-import os
 import signal
 import sys
 from pathlib import Path
@@ -32,11 +31,6 @@ def main(argv=None):
     parser.add_argument(
         "--data-dir", type=Path, help="Recursively scan this directory (default: root)"
     )
-    parser.add_argument(
-        "--email",
-        default=os.environ.get("JSOC_EMAIL"),
-        help="Registered JSOC email (or JSOC_EMAIL)",
-    )
     parser.add_argument("--tolerance-seconds", type=float, default=60)
     parser.add_argument(
         "--dry-run", action="store_true", help="List observations without JSOC requests"
@@ -56,7 +50,6 @@ def main(argv=None):
             args.root, tolerance_seconds=args.tolerance_seconds
         ) as downloader:
             stats = downloader.download(
-                email=args.email,
                 data_dir=args.data_dir,
                 dry_run=args.dry_run,
                 limit=args.limit,

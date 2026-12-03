@@ -1,10 +1,4 @@
-# Minimal scientific dependencies for the Colab AIA downloader (Python >= 3.11).
+# AIA Synoptic downloader (Python >= 3.11); no DRMS or plotting dependencies.
 requests>=2.32.5,<3
-urllib3>=2.2,<3
 numpy>=2,<3
-pandas>=2.3.3,<3
-h5py>=3.15.1,<4
-filelock>=3.16,<4
-sunpy[map]>=7,<8
 astropy>=6.1,<8
-drms==0.9.1

@@ -1,33 +1,30 @@
-"""Save only one AIA 193 FITS beside each coronal-hole boundary file."""
+"""Download one nearest AIA Synoptic 193 FITS beside each boundary TXT."""
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
 import re
 import shutil
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
 from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urljoin, urlsplit
 
+import requests
 from astropy.io import fits
 
-from app.pipeline.solar_disk_pipeline import SolarDiskConfig, prepare_solar_disk
 from app.solar.archive_request_pacer import ArchiveRequestPacer
-from app.solar.jsoc_transport import DRMSClient
-from app.solar.sdo import JSOCSettings, SDOProduct, drms_time
-from app.storage.sdo_storage import sha256
+from app.solar.sdo import drms_time
 
 logger = logging.getLogger(__name__)
-AIA193 = SDOProduct(
-    instrument="aia",
-    series="aia.lev1_euv_12s",
-    segment="image",
-    channel="193",
-    selectors="[193]",
-)
+BASE_URL = "https://jsoc1.stanford.edu/data/aia/synoptic/"
+IMAGE_NAME = re.compile(r"AIA(\d{8})_(\d{4})_0193\.fits")
 
 
 def boundary_time(path):
@@ -41,7 +38,7 @@ def boundary_time(path):
 
 
 def boundary_files(directory):
-    """Yield files immediately, visiting newer date directories first."""
+    """Yield immediately, visiting newer date directories first."""
     for folder, directories, filenames in os.walk(directory):
         directories.sort(reverse=True)
         for name in sorted(filenames, reverse=True):
@@ -49,163 +46,279 @@ def boundary_files(directory):
                 yield Path(folder) / name
 
 
+class _Links(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.hrefs = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() == "a":
+            self.hrefs.extend(value for key, value in attrs if key == "href" and value)
+
+
 class CoronalHoleAIADownloader:
-    def __init__(self, root="files", *, tolerance_seconds=60, provider=None):
+    def __init__(self, root="files", *, tolerance_seconds=60, session=None, pacer=None):
         if not math.isfinite(tolerance_seconds) or tolerance_seconds <= 0:
             raise ValueError("tolerance_seconds must be finite and positive")
         self.root = Path(root).resolve()
         self.tolerance = tolerance_seconds
-        self.provider = provider
-        self.client = None
-        self._runtime = None
-        self._pacer = ArchiveRequestPacer()
+        self.session = session if session is not None else requests.Session()
+        self._owned_session = session is None
+        self._pacer = pacer if pacer is not None else ArchiveRequestPacer()
+        self._hours = {}
+        if self._owned_session:
+            self.session.headers["User-Agent"] = (
+                "Polar-lights/1.0 (AIA Synoptic archive)"
+            )
 
     def __enter__(self):
         return self
 
     def __exit__(self, *args):
-        try:
-            if self.client is not None:
-                self.client.close()
-        finally:
-            if self._runtime is not None:
-                self._runtime.cleanup()
-
-    def _get_fits(self, target, email):
-        if self.provider is not None:
-            return self.provider.get_fits(
-                target, email=email, tolerance_seconds=self.tolerance
-            )
-        if self.client is None:
-            # Working files stay in the runtime's temporary storage, never on Drive.
-            self._runtime = TemporaryDirectory(prefix="polar-aia-")
-            settings = JSOCSettings(
-                search_window_seconds=self.tolerance, keep_fits=True, quick=False
-            )
-            self.client = DRMSClient(settings, request_pacer=self._pacer)
-            self._settings = settings
-        config = SolarDiskConfig(
-            requested_time=target,
-            provider="jsoc",
-            jsoc_email=email,
-            sdo_product=AIA193,
-            jsoc=self._settings,
-            download_base_dir=self._runtime.name,
-            max_time_delta_minutes=self.tolerance / 60,
-            annotate_active_regions=False,
-            save=False,
-        )
-        return prepare_solar_disk(config, fits_only=True, client=self.client)
-
-    def download(self, *, email=None, data_dir=None, dry_run=False, limit=None):
-        """One streaming pass; write only final FITS alongside existing boundaries."""
-        data_dir = Path(data_dir).resolve() if data_dir else self.root
-        if not data_dir.is_dir():
-            raise ValueError(f"Data directory does not exist: {data_dir}")
-        if limit is not None and limit < 1:
-            raise ValueError("limit must be positive")
-        if not dry_run and (not email or "@" not in email):
-            raise ValueError(
-                "Provide a registered JSOC email via --email or JSOC_EMAIL"
-            )
-        stats = {"downloaded": 0, "cached": 0, "planned": 0, "errors": 0}
-        logger.info("Папка с границами КД: %s", data_dir)
-        found = False
-        paths = boundary_files(data_dir)
-        for source in islice(paths, limit) if limit else paths:
-            found = True
-            try:
-                target = boundary_time(source)
-                destination = source.with_name(
-                    f"aia_lev1_{target:%Y%m%d_%H%M%S}_0193.fits"
-                )
-                logger.info(
-                    "Границы КД: %s | время: %s UTC",
-                    source,
-                    target.strftime("%Y-%m-%d %H:%M:%S"),
-                )
-                if self._cached(destination, target):
-                    stats["cached"] += 1
-                    logger.info("Уже скачан, пропускаем: %s", destination)
-                    continue
-                if dry_run:
-                    stats["planned"] += 1
-                    logger.info("Будет сохранён: %s", destination)
-                    continue
-                self._pacer.context = (
-                    f"{target:%Y-%m-%d %H:%M:%S} UTC | {destination.name}"
-                )
-                logger.info(
-                    "Запрашиваем AIA 193 за %s UTC. Результат будет здесь: %s",
-                    target.strftime("%Y-%m-%d %H:%M:%S"),
-                    destination,
-                )
-                raw, provenance = self._get_fits(target, email)
-                raw = Path(raw)
-                actual = datetime.fromisoformat(provenance["record_time_utc"])
-                delta = (actual - target).total_seconds()
-                if abs(delta) > self.tolerance:
-                    raise ValueError("Provider returned a frame outside tolerance")
-                self._copy_fits(raw, destination)
-                # The final FITS is the only persistent result.
-                if self._runtime is not None and raw.is_relative_to(
-                    Path(self._runtime.name)
-                ):
-                    raw.unlink()
-                stats["downloaded"] += 1
-                logger.info(
-                    "СОХРАНЁН: %s | %.1f МиБ | кадр: %s UTC | отклонение: %+.3f с",
-                    destination,
-                    destination.stat().st_size / 1024**2,
-                    actual.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f"),
-                    delta,
-                )
-            except Exception:  # Keep processing other dates after a failed acquisition.
-                stats["errors"] += 1
-                logger.exception("AIA НЕ СОХРАНЁН для %s", source)
-        if not found:
-            logger.warning("Файлы arm_ch_location_*.txt не найдены в %s", data_dir)
-        return stats
+        if self._owned_session:
+            self.session.close()
 
     @staticmethod
-    def _copy_fits(source, destination):
-        # Transfer to the final name: do not create sidecars or new folders on Drive.
+    def _retry_after(value):
+        if not value:
+            return 0
         try:
-            shutil.copyfile(source, destination)
-            if sha256(destination) != sha256(source):
-                raise OSError("Saved FITS differs from the validated download")
-        except BaseException:
-            destination.unlink(missing_ok=True)
-            raise
+            return max(0.0, float(value))
+        except ValueError:
+            try:
+                return max(
+                    0.0,
+                    (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds(),
+                )
+            except (TypeError, ValueError, OverflowError):
+                return 0
 
-    def _cached(self, path, target):
-        """Inspect the existing FITS header; no JSON, full image read, or HTTP."""
+    def _get(self, url, destination=None):
+        """Pace each attempt; retry transient failures and honor Retry-After."""
+        for attempt in range(3):
+            self._pacer.wait()
+            retry_after = 0
+            try:
+                with self.session.get(url, stream=True, timeout=(15, 90)) as response:
+                    if response.status_code in (404, 410):
+                        return None
+                    retry_after = self._retry_after(response.headers.get("Retry-After"))
+                    response.raise_for_status()
+                    if destination is None:
+                        return response.text
+                    size = 0
+                    with destination.open("wb") as stream:
+                        for chunk in response.iter_content(1024 * 1024):
+                            size += len(chunk)
+                            stream.write(chunk)
+                    expected = response.headers.get("Content-Length")
+                    if not size or (
+                        expected
+                        and not response.headers.get("Content-Encoding")
+                        and size != int(expected)
+                    ):
+                        raise OSError("Incomplete FITS transfer")
+                    return destination
+            except (requests.RequestException, OSError) as exc:
+                if destination is not None:
+                    destination.unlink(missing_ok=True)
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                if attempt == 2 or (
+                    status is not None and status < 500 and status not in (403, 429)
+                ):
+                    raise
+                delay = max(30.0 * 2**attempt, retry_after)
+                logger.warning(
+                    "Ошибка запроса %s; повтор через %.0f с: %s",
+                    url,
+                    delay,
+                    type(exc).__name__,
+                )
+                self._pacer._pause(delay)
+        raise RuntimeError(f"Could not fetch {url}")
+
+    def _hour_images(self, hour):
+        url = BASE_URL + f"{hour:%Y/%m/%d}/H{hour:%H}00/"
+        if url not in self._hours:
+            html = self._get(url)
+            images = []
+            if html is not None:
+                parser = _Links()
+                parser.feed(html)
+                directory = urlsplit(url)
+                for href in parser.hrefs:
+                    image_url = urljoin(url, href)
+                    parsed = urlsplit(image_url)
+                    match = IMAGE_NAME.fullmatch(Path(parsed.path).name)
+                    if (
+                        not match
+                        or parsed.netloc != directory.netloc
+                        or str(Path(parsed.path).parent) + "/" != directory.path
+                    ):
+                        continue
+                    try:
+                        timestamp = datetime.strptime(
+                            "".join(match.groups()), "%Y%m%d%H%M"
+                        ).replace(tzinfo=UTC)
+                    except ValueError:
+                        continue
+                    if timestamp.replace(minute=0) == hour:
+                        images.append((timestamp, image_url))
+            self._hours[url] = sorted(set(images))
+        return self._hours[url]
+
+    def _candidates(self, target):
+        start = target - timedelta(seconds=self.tolerance)
+        end = target + timedelta(seconds=self.tolerance)
+        hour = start.replace(minute=0, second=0, microsecond=0)
+        images = []
+        while hour <= end:
+            images.extend(
+                (stamp, url)
+                for stamp, url in self._hour_images(hour)
+                if start <= stamp <= end
+            )
+            hour += timedelta(hours=1)
+        return sorted(
+            images, key=lambda item: (abs((item[0] - target).total_seconds()), item[0])
+        )
+
+    def _fits_time(self, path, target):
+        """Read only headers; skip unsuitable/incomplete files without sidecars."""
         try:
             size = path.stat().st_size
             if size < 2880 or size % 2880:
-                return False
+                return None
             with fits.open(path, memmap=True) as hdus:
                 for hdu in hdus:
                     header = hdus[0].header.copy()
                     header.update(hdu.header)
                     if (
                         header.get("NAXIS") != 2
-                        or min(header.get("NAXIS1", 0), header.get("NAXIS2", 0)) <= 0
+                        or header.get("NAXIS1") != 1024
+                        or header.get("NAXIS2") != 1024
                     ):
                         continue
                     info = hdu.fileinfo()
                     if info is None or size < info["datLoc"] + info["datSpan"]:
-                        return False
-                    if (
-                        not str(header.get("INSTRUME", "")).lower().startswith("aia")
-                        or float(header.get("WAVELNTH", -1)) != 193
-                        or int(header.get("QUALITY", -1)) & AIA193.quality_mask
-                    ):
-                        return False
-                    actual = drms_time(
-                        header.get("T_OBS") or header["DATE-OBS"]
-                    ).utc.to_datetime(timezone=UTC)
-                    return abs((actual - target).total_seconds()) <= self.tolerance
+                        return None
+                    if float(header.get("WAVELNTH", -1)) != 193:
+                        return None
+                    observed = (
+                        header.get("T_OBS")
+                        or header.get("DATE-OBS")
+                        or header["DATE_OBS"]
+                    )
+                    actual = drms_time(observed).utc.to_datetime(timezone=UTC)
+                    if abs((actual - target).total_seconds()) <= self.tolerance:
+                        return actual
         except (OSError, ValueError, KeyError, TypeError):
-            return False
-        return False
+            return None
+        return None
+
+    def _cached(self, source, target):
+        for path in source.parent.glob("AIA????????_????_0193.fits"):
+            if (
+                IMAGE_NAME.fullmatch(path.name)
+                and self._fits_time(path, target) is not None
+            ):
+                return path
+        return None
+
+    @staticmethod
+    def _copy_fits(source, destination):
+        # Only the final FITS is written to the data directory, with no new folders.
+        try:
+            shutil.copyfile(source, destination)
+            with source.open("rb") as original, destination.open("rb") as saved:
+                if (
+                    hashlib.file_digest(original, "sha256").digest()
+                    != hashlib.file_digest(saved, "sha256").digest()
+                ):
+                    raise OSError("Saved FITS differs from the download")
+        except BaseException:
+            destination.unlink(missing_ok=True)
+            raise
+
+    def download(self, *, data_dir=None, dry_run=False, limit=None):
+        """One streaming pass: a nearby hour listing and one selected FITS per TXT."""
+        data_dir = Path(data_dir).resolve() if data_dir else self.root
+        if not data_dir.is_dir():
+            raise ValueError(f"Data directory does not exist: {data_dir}")
+        if limit is not None and (not isinstance(limit, int) or limit < 1):
+            raise ValueError("limit must be a positive integer")
+        stats = {"downloaded": 0, "cached": 0, "planned": 0, "missing": 0, "errors": 0}
+        logger.info("AIA Synoptic 193 Å | папка границ КД: %s", data_dir)
+        found = False
+        paths = boundary_files(data_dir)
+        for source in islice(paths, limit) if limit else paths:
+            found = True
+            try:
+                target = boundary_time(source)
+                logger.info(
+                    "Границы КД: %s | время: %s UTC",
+                    source,
+                    target.strftime("%Y-%m-%d %H:%M:%S"),
+                )
+                cached = self._cached(source, target)
+                if cached is not None:
+                    stats["cached"] += 1
+                    logger.info("Уже скачан, пропускаем: %s", cached)
+                    continue
+                if dry_run:
+                    stats["planned"] += 1
+                    logger.info(
+                        "План: один *_0193.fits в пределах ±%g с, рядом с %s",
+                        self.tolerance,
+                        source,
+                    )
+                    continue
+                self._pacer.context = f"AIA 193 | {target:%Y-%m-%d %H:%M:%S} UTC"
+                logger.info(
+                    "Ищем ближайший Synoptic FITS в пределах ±%g с", self.tolerance
+                )
+                candidates = self._candidates(target)
+                with TemporaryDirectory(prefix="polar-aia-") as temporary:
+                    for stamp, url in candidates:
+                        destination = source.with_name(Path(urlsplit(url).path).name)
+                        logger.info(
+                            "Скачиваем: %s | время в имени: %s UTC | отклонение: %+.0f с",
+                            url,
+                            stamp.strftime("%Y-%m-%d %H:%M:%S"),
+                            (stamp - target).total_seconds(),
+                        )
+                        raw = Path(temporary) / destination.name
+                        if self._get(url, raw) is None:
+                            continue
+                        actual = self._fits_time(raw, target)
+                        if actual is None:
+                            logger.warning(
+                                "FITS не прошёл проверку времени, канала или формата: %s",
+                                url,
+                            )
+                            continue
+                        self._copy_fits(raw, destination)
+                        stats["downloaded"] += 1
+                        logger.info(
+                            "СОХРАНЁН: %s | %.1f МиБ | кадр: %s UTC | отклонение: %+.3f с",
+                            destination,
+                            destination.stat().st_size / 1024**2,
+                            actual.strftime("%Y-%m-%d %H:%M:%S.%f"),
+                            (actual - target).total_seconds(),
+                        )
+                        break
+                    else:
+                        stats["missing"] += 1
+                        logger.warning(
+                            "Нет подходящего AIA Synoptic 193 для %s UTC в пределах ±%g с",
+                            target.isoformat(),
+                            self.tolerance,
+                        )
+            except (
+                Exception
+            ):  # Retry failed dates on the next run; continue other files.
+                stats["errors"] += 1
+                logger.exception("AIA НЕ СОХРАНЁН для %s", source)
+        if not found:
+            logger.warning("Файлы arm_ch_location_*.txt не найдены в %s", data_dir)
+        return stats
