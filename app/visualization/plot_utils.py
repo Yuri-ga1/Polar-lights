@@ -372,6 +372,7 @@ def plot_timeseries_on_ax(
     linewidth: float = 1.5,
     title: str | None = None,
     ylabel: str | None = None,
+    isolated_markers_only: bool = False,
 ) -> None:
     """Plot a standard time series on an existing axis."""
     if df is None or df.empty:
@@ -393,6 +394,13 @@ def plot_timeseries_on_ax(
         elif policy is None:
             line_options["linestyle"] = "none"
         line_options.update(marker=".", markersize=3)
+
+    if isolated_markers_only and line_options.get("linestyle") != "none":
+        valid = np.isfinite(y.to_numpy(dtype=float, na_value=np.nan))
+        previous = np.r_[False, valid[:-1]]
+        following = np.r_[valid[1:], False]
+        isolated = np.flatnonzero(valid & ~previous & ~following)
+        line_options.update(marker=".", markersize=5, markevery=isolated.tolist())
 
     ax.plot(x, y, color=color, linewidth=linewidth, **line_options)
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M\n%d %b"))
