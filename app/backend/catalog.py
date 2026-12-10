@@ -3,6 +3,7 @@
 import re
 from dataclasses import dataclass
 
+from app.simurg.gec_cache import GEC_FREQUENCIES, GEC_NORMALIZATIONS
 from app.storage.timeseries import FrequencyPolicy
 
 from .errors import BackendError
@@ -38,11 +39,10 @@ COLUMNS.update(
     kp=Column("kp", "kp", "", 10800, "kp"),
     kyoto_dst=Column("kyoto_dst", "kyoto", "nT", 3600, "dst"),
 )
-GEC_NORMALIZATIONS = {"gec_tec": "TECU", "gec_0": "GECu", "gec_450": "GECu"}
 GEC = [
     f"gec_{normalization}__{source}"
     for normalization in GEC_NORMALIZATIONS
-    for source in ("igsg", "codg", "uhrg")
+    for source in GEC_FREQUENCIES
 ]
 MAPS = {
     "roti-map": ("roti", "TECU/min"),
@@ -74,7 +74,7 @@ def column_spec(name):
             name,
             "gec",
             GEC_NORMALIZATIONS[normalization],
-            3600,
+            GEC_FREQUENCIES[source].seconds if source in GEC_FREQUENCIES else 3600,
             f"{normalization}/{source}",
         )
     # Processed NMDB station values are relative amplitude percentages sampled

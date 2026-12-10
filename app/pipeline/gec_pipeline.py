@@ -4,11 +4,17 @@ import pandas as pd
 
 from app.logging_config import get_logger, logged_stage
 from app.pipeline.datetime_range import validate_datetime_range
+from app.simurg.gec_cache import (
+    GEC_FREQUENCIES,
+    GEC_NORMALIZATIONS,
+    read_gec_cache,
+    write_checked_years,
+)
 from app.simurg.gec_downloader import GecDownloader
 from app.simurg.gec_processor import GecProcessor
 from app.storage.data_paths import DataPaths
 from app.storage.raw_retention import raw_operation
-from app.storage.timeseries import TimeSeriesStorage, utc
+from app.storage.timeseries import utc
 
 logger = get_logger(__name__)
 
@@ -28,12 +34,10 @@ def prepare_gec_data_range(
 ) -> pd.DataFrame | None:
     """Return datetime plus one column per source, without filling missing GEC.
 
-    Cache complete yearly responses (the smallest API unit). A numeric
-    __checked_year column records successful API queries in the same store,
-    without inferring cadence or interpreting gaps as unavailable data.
-    Archives without this marker are conservatively fetched again. Current-year data is
-    refreshed by default; disable refresh_current_year for offline cache reads.
-    Normalization is preserved in archive names and DataFrame.attrs.
+    Cache complete yearly responses (the smallest API unit) in one CSV per
+    normalization. Successful queries are recorded per source in cache metadata.
+    Current-year data is refreshed by default; disable refresh_current_year
+    for offline cache reads.
     cache_only returns None when acquisition or refresh would be required.
     """
     start, end = validate_datetime_range(
@@ -44,26 +48,19 @@ def prepare_gec_data_range(
     downloader = GecDownloader(raw, sources, normalization, timeout=timeout)
     processor = GecProcessor(raw)
     sources = downloader.sources
-    stores = {
-        s: TimeSeriesStorage(paths.processed_file(f"gec/{normalization}/{s}"))
-        for s in sources
-    }
     with raw_operation(raw) as operation:
-        frames = {s: store.read() for s, store in stores.items()}
+        store, metadata_path, frame, checked_years = read_gec_cache(
+            paths, normalization, operation
+        )
         for year in range(start.year, end.year + 1):
-            needed = []
-            for source, frame in frames.items():
-                checked = (
-                    "__checked_year" in frame and frame["__checked_year"].eq(year).any()
-                )
-                if (
-                    not checked
-                    or refresh
-                    or (
-                        refresh_current_year and year == pd.Timestamp.now(tz="UTC").year
-                    )
-                ):
-                    needed.append(source)
+            refresh_year = refresh or (
+                refresh_current_year and year == pd.Timestamp.now(tz="UTC").year
+            )
+            needed = [
+                source
+                for source in sources
+                if refresh_year or year not in checked_years.get(source, ())
+            ]
             logger.info(
                 "GEC processed cache inspected",
                 extra={
@@ -86,14 +83,17 @@ def prepare_gec_data_range(
                 raise ValueError(
                     "SIMuRG returned timestamps outside the requested year"
                 )
+            frame = store.merge(rows)
+            operation.verify_frame(store.path, rows)
             for source in needed:
-                incoming = rows[[source]].copy()
-                incoming.loc[incoming.index[0], "__checked_year"] = year
-                frames[source] = stores[source].merge(incoming)
-                operation.verify_frame(stores[source].path, incoming)
-        result = pd.concat([frames[s].reindex(columns=[s]) for s in sources], axis=1)
-        result = result.sort_index().loc[utc(start) : utc(end)].reset_index()
-        result.attrs.update(normalization=normalization, sources=sources)
-        if normalization == "gec_tec":
-            result.attrs["units"] = "TECU"
+                checked_years.setdefault(source, set()).add(year)
+            write_checked_years(metadata_path, checked_years)
+        result = frame.loc[utc(start) : utc(end)].reindex(columns=sources).reset_index()
+        result.attrs.update(
+            normalization=normalization,
+            sources=sources,
+            frequency_policies={s: GEC_FREQUENCIES[s] for s in sources if s in GEC_FREQUENCIES},
+        )
+        if normalization in GEC_NORMALIZATIONS:
+            result.attrs["units"] = GEC_NORMALIZATIONS[normalization]
         return result

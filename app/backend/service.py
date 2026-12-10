@@ -7,7 +7,9 @@ import pandas as pd
 from filelock import FileLock
 
 from app.base_classes.base_processor import BaseProcessor
-from app.storage.timeseries import TimeSeriesStorage, iso, utc
+from app.simurg.gec_cache import GEC_FREQUENCIES, GEC_NORMALIZATIONS, gec_data_path
+from app.storage.data_paths import DataPaths
+from app.storage.timeseries import TIME_COLUMNS, TimeSeriesStorage, iso, utc
 
 from .adapters import SourceAdapters
 from .catalog import (
@@ -45,16 +47,26 @@ class DataService:
             if hasattr(self.adapters, "import_legacy"):
                 self.adapters.import_legacy(self.storage)
 
+    def _gec_archives(self):
+        paths = DataPaths(self.settings.root)
+        return {
+            normalization: path
+            for normalization in GEC_NORMALIZATIONS
+            if (path := gec_data_path(paths, normalization)).is_file()
+        }
+
     def catalog(self):
         with self._cache_lock:
             station_path = self.settings.root / "processed" / "nmdb_stations.csv"
             aurora_path = self._aurora_path()
+            gec_archives = self._gec_archives()
             signature = (
                 self.storage.path.stat().st_mtime_ns
                 if self.storage.path.exists()
                 else None,
                 station_path.stat().st_mtime_ns if station_path.exists() else None,
                 aurora_path.stat().st_mtime_ns if aurora_path.exists() else None,
+                tuple((name, path.stat().st_mtime_ns) for name, path in gec_archives.items()),
             )
             if self._catalog_cache is None or self._catalog_cache[0] != signature:
                 aurora_default = None
@@ -70,10 +82,16 @@ class DataService:
                             )
                     except (OSError, ValueError, pd.errors.ParserError):
                         pass
+                gec_columns = [
+                    f"gec_{name}__{source}"
+                    for name, path in gec_archives.items()
+                    for source in pd.read_csv(path, nrows=0).columns
+                    if source not in TIME_COLUMNS
+                ]
                 self._catalog_cache = (
                     signature,
                     catalog(
-                        self.storage.read().columns,
+                        [*self.storage.read().columns, *gec_columns],
                         True,
                         self.adapters.nmdb_station_metadata()
                         if hasattr(self.adapters, "nmdb_station_metadata")
@@ -212,7 +230,6 @@ class DataService:
         regular = {c: s for c, s in specs.items() if s.source != "gec"}
         gec_columns = [c for c in specs if c not in regular]
         errors = []
-        gec_index = pd.DatetimeIndex([], tz="UTC")
         begin = time.perf_counter()
         frame = (
             BaseProcessor().get_data(
@@ -232,20 +249,25 @@ class DataService:
                 rows = self.adapters.acquire(
                     "gec", utc(p.start), utc(p.end), gec_columns
                 )
-                gec_index = rows.index
-                self.storage.merge(rows)
                 frame = pd.concat([frame, rows], axis=1).sort_index()
             except BackendError as exc:
                 errors.append(exc.body())
                 frame = frame.reindex(columns=p.columns)
         # Include absent expected samples, but do not invent values or repeat
         # sparse samples at the cadence of the densest source.
-        index = pd.DatetimeIndex([], tz="UTC")
-        for spec in regular.values():
-            index = index.union(spec.policy.expected(p.start, p.end))
-        index = index.union(
-            frame.index if gec_columns else frame.dropna(how="all").index
-        ).sort_values()
+        expected = {c: spec.policy.expected(p.start, p.end) for c, spec in regular.items()}
+        for column in gec_columns:
+            source = specs[column].raw_name.split("/")[1]
+            policy = GEC_FREQUENCIES.get(source)
+            expected[column] = (
+                policy.expected(p.start, p.end)
+                if policy is not None
+                else frame.index[frame[column].notna()]
+            )
+        index = frame.index if gec_columns else frame.dropna(how="all").index
+        for timestamps in expected.values():
+            index = index.union(timestamps)
+        index = index.sort_values()
         if (
             len(index) > self.settings.max_samples
             or len(index) * len(specs) > self.settings.max_cells
@@ -273,15 +295,12 @@ class DataService:
         )
         missing.update(
             {
-                c: [(t, t) for t in gec_index[frame.loc[gec_index, c].isna()]]
+                c: [(t, t) for t in expected[c][frame.loc[expected[c], c].isna()]]
                 for c in gec_columns
             }
         )
         column_metadata = {}
         for column, spec in specs.items():
-            expected = (
-                spec.policy.expected(p.start, p.end) if column in regular else gec_index
-            )
             station = {}
             if spec.source == "nmdb" and hasattr(
                 self.adapters, "nmdb_station_metadata"
@@ -304,7 +323,7 @@ class DataService:
                 **({"station": spec.raw_name, **station} if station else {}),
                 "datasetVersion": self.storage.version(frame[[column]].dropna()),
                 "missingIntervals": [[iso(a), iso(b)] for a, b in missing[column]],
-                "missingCount": int(frame.reindex(expected)[column].isna().sum()),
+                "missingCount": int(frame.loc[expected[column], column].isna().sum()),
             }
         result = {
             "dataType": "timeseries",
@@ -668,16 +687,23 @@ class DataService:
                 "generatedAt": iso(pd.Timestamp.now(tz="UTC")),
                 "source": "GIM" if product == "gim-map" else "SIMuRG",
             }
+        gec_archives = self._gec_archives() if product in ("gec", "timeseries") else {}
         signature = (
             (self.storage.path.stat().st_mtime_ns, self.storage.path.stat().st_size)
             if self.storage.path.exists()
-            else None
+            else None,
+            tuple((name, path.stat().st_mtime_ns) for name, path in gec_archives.items()),
         )
         key = (product, str(start), str(end), offset, limit, signature)
         with self._cache_lock:
             if key in self._availability:
                 return self._availability[key]
         frame = self.storage.read()
+        for normalization, path in gec_archives.items():
+            gec = TimeSeriesStorage(path).read().add_prefix(f"gec_{normalization}__")
+            frame = pd.concat(
+                [frame.drop(columns=gec.columns, errors="ignore"), gec], axis=1
+            ).sort_index()
         columns = (
             list(frame.columns)
             if product == "timeseries"

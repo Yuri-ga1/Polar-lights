@@ -382,7 +382,19 @@ def plot_timeseries_on_ax(
     x = pd.to_datetime(df[time_col], errors="coerce")
     y = pd.to_numeric(df[value_col], errors="coerce")
 
-    ax.plot(x, y, color=color, linewidth=linewidth)
+    line_options = {}
+    if "frequency_policies" in df.attrs:
+        policy = df.attrs["frequency_policies"].get(value_col)
+        if policy is not None and x.notna().any():
+            values = pd.Series(y.to_numpy(), index=x)[x.notna().to_numpy()]
+            expected = policy.expected(values.index.min(), values.index.max())
+            values = values.reindex(expected.union(values.dropna().index))
+            x, y = values.index, values
+        elif policy is None:
+            line_options["linestyle"] = "none"
+        line_options.update(marker=".", markersize=3)
+
+    ax.plot(x, y, color=color, linewidth=linewidth, **line_options)
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M\n%d %b"))
     ax.grid(True, alpha=0.3)
     if title:
