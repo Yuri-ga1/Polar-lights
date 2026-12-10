@@ -8,6 +8,8 @@ import matplotlib.dates as mdates
 import matplotlib.ticker as mticker
 from cartopy import feature
 from cartopy.mpl.gridliner import LATITUDE_FORMATTER, LONGITUDE_FORMATTER
+from matplotlib.cm import ScalarMappable
+from matplotlib.colorbar import Colorbar
 
 from app.visualization.geomagnetic_continents import plot_geomagnetic_continents
 
@@ -277,10 +279,31 @@ def add_panel_label(ax: plt.Axes, label: str) -> None:
     )
 
 
+def add_colorbar(
+    fig: plt.Figure,
+    mappable: ScalarMappable,
+    *,
+    ax: plt.Axes | None = None,
+    cax: plt.Axes | None = None,
+    label: str | None = None,
+    ticks: Iterable[float] | None = None,
+    label_kwargs: dict | None = None,
+    **colorbar_kwargs,
+) -> Colorbar:
+    """Draw a colorbar with five equally spaced ticks by default."""
+    cbar = fig.colorbar(mappable, ax=ax, cax=cax, **colorbar_kwargs)
+    if ticks is None:
+        ticks = np.linspace(cbar.vmin, cbar.vmax, num=5)
+    cbar.set_ticks(list(ticks))
+    if label is not None:
+        cbar.set_label(label, **(label_kwargs or {}))
+    return cbar
+
+
 def add_colorbar_right(
     fig: plt.Figure,
     ax: plt.Axes,
-    mappable,
+    mappable: ScalarMappable,
     label: str,
     ticks: Iterable[float] | None = None,
     height_fraction: float = 1.0,
@@ -297,10 +320,14 @@ def add_colorbar_right(
             colorbar_height,
         ]
     )
-    cbar = fig.colorbar(mappable, cax=cax)
-    if ticks is not None:
-        cbar.set_ticks(list(ticks))
-    cbar.ax.set_ylabel(label, rotation=-90, va="bottom")
+    add_colorbar(
+        fig,
+        mappable,
+        cax=cax,
+        label=label,
+        ticks=ticks,
+        label_kwargs={"rotation": -90, "va": "bottom"},
+    )
 
 
 def plot_kp_bars(

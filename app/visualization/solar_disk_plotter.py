@@ -11,6 +11,7 @@ from matplotlib.transforms import Bbox
 
 from app.logging_config import logged_stage
 from app.solar.models import SolarDiskData, utc_datetime
+from app.visualization.plot_utils import add_colorbar
 
 
 @logged_stage("plot", entry=True)
@@ -120,7 +121,8 @@ def plot_solar_disk_on_ax(ax, data: SolarDiskData):
         box = Text.get_window_extent(annotation, renderer).expanded(1.08, 1.2)
         occupied.append(box)
     if config.colorbar:
-        ax.figure.colorbar(
+        add_colorbar(
+            ax.figure,
             image,
             ax=ax,
             fraction=0.046,

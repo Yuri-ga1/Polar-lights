@@ -27,6 +27,7 @@ from app.visualization.geo_utils import (
     solar_terminator,
 )
 from app.visualization.plot_utils import (
+    add_colorbar,
     add_colorbar_right,
     add_panel_label,
     normalize_map_projection,
@@ -381,12 +382,6 @@ def add_polar_legend(
     )
 
 
-def _colorbar_ticks(color_limits: tuple[float, float]) -> list[float]:
-    vmin, vmax = color_limits
-    step = (vmax - vmin) / 4
-    return [vmin + step * idx for idx in range(5)]
-
-
 @logged_stage("plot", entry=True)
 def plot_map(
     data: dict[datetime, np.ndarray],
@@ -562,7 +557,6 @@ def plot_map(
                 ax=ax1,
                 mappable=sctr,
                 label=cbar_label,
-                ticks=_colorbar_ticks((color_limits.min, color_limits.max)),
                 height_fraction=colorbar_height_fraction,
                 y_offset_fraction=colorbar_y_offset_fraction,
             )
@@ -865,9 +859,7 @@ def plot_simurg_map_on_ax(
     )
 
     if show_colorbar:
-        cbar = ax.figure.colorbar(sctr, cax=cbar_ax, ax=ax)
-        if colorbar_label:
-            cbar.set_label(colorbar_label)
+        add_colorbar(ax.figure, sctr, ax=ax, cax=cbar_ax, label=colorbar_label or None)
 
     if title is not None:
         ax.set_title(title)

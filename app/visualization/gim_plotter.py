@@ -36,7 +36,7 @@ class GimColorLimits:
     units: str
 
 
-GIM_TEC_LIMITS = GimColorLimits(0.0, 150.0, "TECU")
+GIM_TEC_LIMITS = GimColorLimits(0.0, 120.0, "TECU")
 
 
 def _to_grid(arr: NDArray) -> tuple[NDArray, NDArray, NDArray]:
