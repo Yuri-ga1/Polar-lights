@@ -3,7 +3,7 @@ from __future__ import annotations
 import gc
 import os
 from collections import namedtuple
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from math import ceil
 from typing import Iterable, NamedTuple
@@ -17,6 +17,7 @@ import matplotlib.ticker as mticker
 import numpy as np
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+from matplotlib.font_manager import FontProperties
 from matplotlib.lines import Line2D
 
 from app.progress_bar import ProgressBar
@@ -198,6 +199,8 @@ def format_simurg_map_title(product_name: str, plot_time: datetime) -> str:
 
 
 def format_simurg_time_title(plot_time: datetime) -> str:
+    if plot_time.tzinfo is not None:
+        plot_time = plot_time.astimezone(timezone.utc)
     return f"{plot_time.strftime(TIME_FORMAT_TITLE)[:-7]} UT"
 
 
@@ -452,11 +455,12 @@ def plot_map(
 
     subplot_marks = panel_labels(nrows * ncols)
 
-    figsize = (
-        (17, max(6.8, 5.35 * nrows))
-        if is_paired_polar_projection
-        else (FIGSIZE_WIDTH, max(5.2, 5.7 * nrows))
-    )
+    if is_paired_polar_projection:
+        figsize = (17, max(6.8, 5.35 * nrows))
+    elif is_polar_projection:
+        figsize = (FIGSIZE_WIDTH, max(5.2, 5.7 * nrows))
+    else:
+        figsize = (FIGSIZE_WIDTH, max(5.7, 5.25 * nrows - 1.0))
     fig = Figure(figsize=figsize)
     FigureCanvasAgg(fig)
     if is_polar_projection:
@@ -465,36 +469,45 @@ def plot_map(
             if len(resolved_projection_names) > 1
             else format_projection_title(resolved_projection_names[0])
         )
-        fig.suptitle(
+        figure_title = fig.suptitle(
             f"{product.long_name} - {title_projection}",
             y=0.98,
         )
+        # Reserve room for both title lines, including in a single-row figure.
+        panel_font = FontProperties(size=plt.rcParams["axes.titlesize"])
+        title_space = (
+            figure_title.get_fontsize()
+            + panel_font.get_size_in_points()
+            + plt.rcParams["axes.titlepad"]
+            + 6
+        )
+        polar_top = 0.98 - title_space / (72 * fig.get_figheight())
 
-    grid = fig.add_gridspec(nrows, ncols)
+    grid = fig.add_gridspec(nrows, ncols if is_polar_projection else 2 * ncols)
     if is_paired_polar_projection:
         fig.subplots_adjust(
-            top=0.91,
+            top=min(0.91, polar_top),
             bottom=0.13 if show_polar_legend else 0.07,
-            # wspace=-0.28,
-            wspace=-0.4,
+            wspace=-0.12,
             hspace=0.24,
         )
     elif is_polar_projection:
         polar_bottom = 0.2 if show_polar_legend else 0.1
         fig.subplots_adjust(
-            top=0.9,
+            top=min(0.9, polar_top),
             bottom=polar_bottom,
             wspace=-0.16,
             hspace=0.38,
         )
     else:
-        fig.subplots_adjust(hspace=0.28, wspace=0.3)
+        fig.subplots_adjust(hspace=0.32, wspace=0.7)
 
     axis_specs: list[tuple[plt.Axes, datetime, str, int]] = []
 
     for row_idx in range(nrows):
         for col_idx in range(ncols):
             flat_idx = row_idx * ncols + col_idx
+            subplot_spec = grid[row_idx, col_idx]
 
             if paired_projection_panel:
                 time = plot_times[row_idx]
@@ -502,17 +515,17 @@ def plot_map(
             else:
                 projection_name = resolved_projection_names[0]
                 if flat_idx >= len(plot_times):
-                    ax = fig.add_subplot(
-                        grid[row_idx, col_idx],
-                        projection=resolve_map_projection(projection_name),
-                    )
-                    ax.axis("off")
                     continue
 
                 time = plot_times[flat_idx]
+                if not is_polar_projection:
+                    # Center the last row when it has fewer maps than the others.
+                    row_count = min(ncols, len(plot_times) - row_idx * ncols)
+                    start_col = ncols - row_count + 2 * col_idx
+                    subplot_spec = grid[row_idx, start_col : start_col + 2]
 
             ax = fig.add_subplot(
-                grid[row_idx, col_idx],
+                subplot_spec,
                 projection=resolve_map_projection(projection_name),
             )
             axis_specs.append((ax, time, projection_name, flat_idx))
@@ -521,17 +534,10 @@ def plot_map(
 
         color_limits = scale_color_limits(product, colorbar_limit_scaling)
         arr = data[time]
-        panel_title = None
-        if not paired_projection_panel:
-            if is_polar_projection:
-                panel_title = format_simurg_time_title(time)
-            else:
-                panel_title = format_simurg_map_title(product.long_name, time)
 
         sctr = plot_simurg_map_on_ax(
             ax1,
             arr,
-            title=panel_title,
             cmap=map_params.cmap,
             point_size=point_size if point_size is not None else map_params.point_size,
             plot_time=time,
@@ -546,6 +552,7 @@ def plot_map(
             geomagnetic_levels=geomagnetic_levels,
             magnetic_coordinates=magnetic_coordinates,
         )
+        ax1.set_title(format_simurg_time_title(time), y=1.0)
 
         if show_panel_labels:
             add_panel_label(ax=ax1, label=subplot_marks[axs_index])
@@ -570,27 +577,6 @@ def plot_map(
                 label=cbar_label,
                 height_fraction=colorbar_height_fraction,
                 y_offset_fraction=colorbar_y_offset_fraction,
-            )
-
-    if paired_projection_panel:
-        for time in plot_times:
-            row_axes = [
-                ax
-                for ax, row_time, _projection_name, _flat_idx in axis_specs
-                if row_time == time
-            ]
-            if not row_axes:
-                continue
-
-            left = min(ax.get_position().x0 for ax in row_axes)
-            right = max(ax.get_position().x1 for ax in row_axes)
-            top = max(ax.get_position().y1 for ax in row_axes)
-            fig.text(
-                (left + right) / 2,
-                top,
-                format_simurg_time_title(time),
-                ha="center",
-                va="bottom",
             )
 
     if is_polar_projection and show_polar_legend:
@@ -618,6 +604,7 @@ def plot_map(
     fig.canvas.draw()
     fig.savefig(
         save_path,
+        bbox_inches="tight",
         pad_inches=0.08,
     )
     get_logger(__name__).info("Plot saved", extra={"event": "plot_saved", "context": {"path": save_path}})
