@@ -219,6 +219,19 @@ def resolve_map_projection_names(map_projection: str | None = None) -> list[str]
     return [normalize_map_projection(map_projection)]
 
 
+def _map_output_tag(projection_names: list[str], magnetic_coordinates: bool) -> str:
+    coordinates = "aacgm" if magnetic_coordinates else "geo"
+    projection_tags = {
+        "global": "plate_carree",
+        "north_pole": "north_polar",
+        "south_pole": "south_polar",
+    }
+    projection = (
+        projection_tags[projection_names[0]] if len(projection_names) == 1 else "polar"
+    )
+    return f"{coordinates}_{projection}"
+
+
 def _format_geomagnetic_levels(
     levels: Iterable[float],
     map_projection: str | None,
@@ -402,9 +415,7 @@ def plot_map(
     show_polar_legend: bool = True,
     magnetic_coordinates: bool = False,
 ) -> plt.Figure:
-    """
-    Plotting data on globe (or part of globe).
-    """
+    """Plot maps, including coordinates and projection in the default filename."""
 
     product = _resolve_product(product_type)
     ncols = 2
@@ -598,8 +609,11 @@ def plot_map(
             noon_line_linewidth=2.5,
         )
 
+    if not save_name:
+        output_tag = _map_output_tag(resolved_projection_names, magnetic_coordinates)
+        save_name = f"{product.hdf_name.upper()}_{output_tag}.png"
     os.makedirs(save_dir, exist_ok=True)
-    save_path = os.path.join(save_dir, save_name or f"{product.hdf_name.upper()}.png")
+    save_path = os.path.join(save_dir, save_name)
 
     fig.canvas.draw()
     fig.savefig(
@@ -634,7 +648,8 @@ def plot_all_maps(
     """
     Plot all available SIMuRG maps, split into saved figures for notebook workflows.
 
-    Returns the output directory path. Set keep_figures=True to keep figures open for display.
+    Returns the coordinate/projection subdirectory of save_dir. Set
+    keep_figures=True to keep figures open for display.
 
     The total number of maps is detected automatically for dictionaries. Pass
     total_maps when data is a lazy iterable and its size is known by the caller.
@@ -643,6 +658,10 @@ def plot_all_maps(
         raise ValueError("total_maps must be positive.")
 
     product = _resolve_product(product_type)
+    projection_names = resolve_map_projection_names(map_projection)
+    output_dir = os.path.join(
+        save_dir, _map_output_tag(projection_names, magnetic_coordinates)
+    )
     wrote_any = False
     processed_maps = 0
     progress_total = total_maps
@@ -689,7 +708,7 @@ def plot_all_maps(
                     data=group_data,
                     plot_times=group_times,
                     product_type=product_type,
-                    save_dir=save_dir,
+                    save_dir=output_dir,
                     save_name=save_name,
                     show_noon_line=show_noon_line,
                     noon_line_color=noon_line_color,
@@ -737,7 +756,7 @@ def plot_all_maps(
             "total_maps does not match the number of processed data slices."
         )
 
-    return save_dir
+    return output_dir
 
 
 @logged_stage("plot", entry=True)
