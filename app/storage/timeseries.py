@@ -103,14 +103,21 @@ class TimeSeriesStorage:
     def _read(self):
         if not self.path.exists():
             return self.normalize(pd.DataFrame())
-        return self.normalize(pd.read_csv(self.path))
+        return self.normalize(pd.read_csv(self.path, float_precision="round_trip"))
 
-    def merge(self, incoming: pd.DataFrame, *, overwrite: bool = True) -> pd.DataFrame:
+    def merge(
+        self, incoming: pd.DataFrame, *, overwrite: bool = True, append_only: bool = False
+    ) -> pd.DataFrame:
+        """Merge observations, optionally keeping existing rows intact."""
         incoming = self.normalize(incoming)
         if incoming.empty:
             return self.read()
         with self.lock():
             old = self._read()
+            if append_only:
+                incoming = incoming.loc[~incoming.index.isin(old.index)]
+                if incoming.empty:
+                    return old
             merged = (
                 incoming.combine_first(old)
                 if overwrite

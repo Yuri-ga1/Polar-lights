@@ -6,6 +6,7 @@ import glob
 from dataclasses import dataclass
 from datetime import date, datetime
 from io import StringIO
+from pathlib import Path
 from typing import Optional, Union
 
 import numpy as np
@@ -20,7 +21,9 @@ from app.pipeline.datetime_range import (
 )
 
 from app.logging_config import logged_stage
+from app.storage.data_paths import DataPaths
 from app.storage.raw_retention import raw_locked
+from app.storage.timeseries import TimeSeriesStorage
 
 
 @dataclass(frozen=True)
@@ -134,12 +137,8 @@ class IonosondeProcessor(BaseProcessor):
             return None
 
         filename = os.path.basename(path)
-        station_code = filename[:5]
-
-        if re.fullmatch(r"[A-Z0-9_]{5}", station_code):
-            return station_code
-
-        return None
+        match = re.match(r"([A-Z0-9_]{5})(?:_|\.)", filename)
+        return match.group(1) if match else None
 
     @staticmethod
     def _parse_coord_token(token: str) -> tuple[float, str] | None:
@@ -321,6 +320,8 @@ class IonosondeProcessor(BaseProcessor):
             return None
         
         station_metadata = self._extract_station_metadata(raw, path)
+        if station and station_metadata["code"] != station.strip().upper():
+            return None
 
         df = self._parse_downloaded_text(raw)
         if df.empty:
@@ -329,7 +330,7 @@ class IonosondeProcessor(BaseProcessor):
         dt0 = pd.Timestamp(target_day) - pd.Timedelta(days=days_range)
         dt1 = pd.Timestamp(target_day) + pd.Timedelta(days=days_range + 1)
         df_window = df[(df["datetime"] >= dt0) & (df["datetime"] < dt1)].copy()
-        if df_window.empty:
+        if not df_window["datetime"].dt.date.eq(target_day).any():
             return None
 
         out = self._compute_q_local_time_mean(
@@ -386,16 +387,25 @@ class IonosondeProcessor(BaseProcessor):
                 station=station,
                 days_range=days_range,
             )
-            if df is not None and not df.empty and attrs is None:
+            df = filter_dataframe_by_datetime_range(df, start_dt, end_dt)
+            if df is None or df.empty or not df.attrs.get("station_code"):
+                continue
+            if attrs is None:
                 attrs = dict(df.attrs)
+                station = attrs["station_code"]
             frames.append(df)
 
         out = concat_dataframes(frames)
-        out = filter_dataframe_by_datetime_range(out, start_dt, end_dt)
-        if out is None or out.empty:
-            return None
-
-        if attrs:
+        if out is not None and attrs is not None:
             out.attrs.update(attrs)
-
         return out
+
+    @staticmethod
+    def save_processed(paths: DataPaths, frame: pd.DataFrame) -> Path:
+        """Save new observations in the CSV for the frame's station."""
+        station = frame.attrs.get("station_code")
+        if not station:
+            raise ValueError("Cannot save GIRO data without a station code")
+        path = paths.giro_station_file(station)
+        TimeSeriesStorage(path).merge(frame, append_only=True)
+        return path

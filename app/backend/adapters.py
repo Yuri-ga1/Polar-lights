@@ -6,14 +6,17 @@ from pathlib import Path
 import pandas as pd
 
 from app.base_classes.base_processor import BaseProcessor
+from app.storage.data_paths import DataPaths
 from app.storage.raw_retention import preserve_operation, raw_operation
 from app.storage.timeseries import TimeSeriesStorage
 
-from .catalog import COLUMNS, column_spec
+from .catalog import COLUMNS, column_spec, product_columns
 from .errors import BackendError
 from .logging import get_logger
 
 logger = get_logger(__name__)
+
+GIRO_API_STATION = "AL945"
 
 
 class SourceAdapters:
@@ -26,6 +29,15 @@ class SourceAdapters:
             return self._acquire(source, start, end, columns)
         with raw_operation(self.raw_dir(source)) as operation:
             archive = self.root / "processed" / f"{source}.csv"
+            if source == "giro":
+                legacy = archive
+                archive = DataPaths.from_root(self.root).giro_api_cache(GIRO_API_STATION)
+                if not archive.is_file() and legacy.is_file():
+                    # The old file may also contain notebook rows without a station code.
+                    cached = TimeSeriesStorage(legacy).read()
+                    cached = cached.reindex(columns=product_columns("giro")).dropna(how="all")
+                    if not cached.empty:
+                        TimeSeriesStorage(archive).merge(cached)
             if source != "nmdb" and archive.is_file():
                 cached = TimeSeriesStorage(archive).read()
                 policies = {c: column_spec(c).policy for c in columns}
@@ -36,7 +48,6 @@ class SourceAdapters:
             if source != "nmdb":
                 # Persist the complete parsed response, including times outside
                 # the requested API interval, before discarding its source.
-                archive = self.root / "processed" / f"{source}.csv"
                 TimeSeriesStorage(archive).merge(frame)
                 operation.verify_frame(archive, frame)
             return frame.reindex(columns=columns).loc[start:end]
@@ -227,14 +238,16 @@ class SourceAdapters:
         from app.ionosonde.ionosonde_processor import IonosondeProcessor
 
         folder = self.raw_dir("giro")
+        station = GIRO_API_STATION
+        prefix = f"giro_{station.lower()}"
         frames = []
         for day in pd.date_range(start.normalize(), end.normalize(), freq="D"):
             report = self.download(
                 IonosondeDownloader(folder).download,
                 str(day.date()),
-                station="AL945",
+                station=station,
                 days_range=0,
-                filename=f"AL945_backend_{day:%Y%m%d}.txt",
+                filename=f"{station}_backend_{day:%Y%m%d}.txt",
             )
             path = report.output_path
             if not path:
@@ -250,7 +263,7 @@ class SourceAdapters:
 
             frames.append(
                 self.process(parse).rename(
-                    columns={"foF2": "giro_al945_fof2", "hmF2": "giro_al945_hmf2"}
+                    columns={"foF2": f"{prefix}_fof2", "hmF2": f"{prefix}_hmf2"}
                 )
             )
         return pd.concat(frames, ignore_index=True) if frames else None

@@ -19,6 +19,7 @@ from filelock import FileLock, Timeout
 
 from app.logging_config import get_logger
 from app.storage.atomic import publish
+from app.storage.data_paths import DataPaths
 from app.storage.timeseries import TimeSeriesStorage, utc
 
 logger = get_logger(__name__)
@@ -133,6 +134,14 @@ class RawOperation:
         )
         self.verified = True
 
+    def verify_giro_station(self, paths, source):
+        """Retain the raw response unless the station CSV covers it in full."""
+        try:
+            station, frame = _giro_raw_frame(Path(source))
+            self.verify_frame(paths.giro_station_file(station), frame)
+        except (OSError, ValueError, KeyError, AssertionError):
+            self.failed = True
+
     def verify_slices(self, destination, slices):
         import numpy as np
 
@@ -237,9 +246,21 @@ def _digest(path):
     return digest.digest()
 
 
+def _giro_raw_frame(source):
+    from app.ionosonde.ionosonde_processor import IonosondeProcessor
+
+    processor = IonosondeProcessor(source.parent)
+    raw = source.read_text(encoding="utf-8")
+    station = processor._extract_station_metadata(raw, str(source))["code"]
+    if not station:
+        raise ValueError(f"No GIRO station code in {source}")
+    return station, processor._parse_downloaded_text(raw)
+
+
 def _historical_frame(root, source):
     """Parse a complete known source response using its existing processor."""
     kind = source.parent.name
+    destination = root / "processed" / f"{kind}.csv"
     if kind == "omni":
         from app.omni.omni_processor import OmniProcessor
 
@@ -255,11 +276,13 @@ def _historical_frame(root, source):
 
         frame = KyotoProcessor(source.parent)._load_month_file(source)
     elif kind == "giro":
-        from app.ionosonde.ionosonde_processor import IonosondeProcessor
-
-        frame = IonosondeProcessor(source.parent)._parse_downloaded_text(
-            source.read_text(encoding="utf-8")
-        )
+        station, frame = _giro_raw_frame(source)
+        paths = DataPaths.from_root(root)
+        destination = paths.giro_station_file(station)
+        if source.name.startswith(f"{station}_backend_"):
+            destination = paths.giro_api_cache(station)
+            prefix = f"giro_{station.lower()}"
+            frame = frame.rename(columns={"foF2": f"{prefix}_fof2", "hmF2": f"{prefix}_hmf2"})
     elif kind == "nmdb":
         from app.nmdb.nmdb_processor import NmdbProcessor
 
@@ -274,24 +297,27 @@ def _historical_frame(root, source):
         )
     else:
         raise ValueError("Unknown raw format")
-    # Source-specific notebook CSVs may use raw column names; backend archives
-    # use catalog names. Test both without dropping any parsed columns or times.
-    from app.backend.catalog import COLUMNS
-
-    mapping = {
-        spec.raw_name: spec.name for spec in COLUMNS.values() if spec.source == kind
-    }
-    destination = root / "processed" / f"{kind}.csv"
+    if any(p.is_symlink() for p in (destination, *destination.parents)):
+        raise ValueError("Symlink")
+    identity = destination.stat()
     operation = RawOperation(source.parent)
     try:
         operation.verify_frame(destination, frame, durable=False)
     except (KeyError, ValueError, AssertionError):
+        if kind == "giro":
+            raise
+        # Other sources may use catalog names instead of raw column names.
+        from app.backend.catalog import COLUMNS
+
+        mapping = {
+            spec.raw_name: spec.name for spec in COLUMNS.values() if spec.source == kind
+        }
         operation.verify_frame(
             destination, frame.rename(columns=mapping), durable=False
         )
     if not operation.verified:
         raise ValueError("No complete processed result")
-    return destination
+    return destination, identity
 
 
 def _historical_gim(root, source):
@@ -366,11 +392,7 @@ def _cleanup_historical(root, apply):
                     ".html",
                     ".for",
                 ):
-                    destination = root / "processed" / f"{source.parent.name}.csv"
-                    identity = destination.stat()
-                    if any(p.is_symlink() for p in (destination, *destination.parents)):
-                        raise ValueError("Symlink")
-                    _historical_frame(root, source)
+                    destination, identity = _historical_frame(root, source)
                 else:
                     raise ValueError("Unrecognized file or incomplete download")
                 # Expensive validation is outside the DB write transaction.

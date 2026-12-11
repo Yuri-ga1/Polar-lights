@@ -101,16 +101,15 @@ def run_misc_pipeline(
 
     ionosonde_dir = str(paths.raw_source("giro"))
     with raw_operation(ionosonde_dir) as operation:
-        IonosondeDownloader(out_dir=ionosonde_dir).download(target_date=date_str, station=ionosonde_code)
-        ionosonde_df = IonosondeProcessor(folder_path=ionosonde_dir).load(
-            target_date=date_str,
-            station=ionosonde_code,
+        report = IonosondeDownloader(out_dir=ionosonde_dir).download(
+            target_date=date_str, station=ionosonde_code
         )
+        processor = IonosondeProcessor(folder_path=ionosonde_dir)
+        ionosonde_df = processor.load(target_date=date_str, station=report.station)
         if ionosonde_df is not None and not ionosonde_df.empty:
-            IonosondeProcessor(folder_path=ionosonde_dir).update_processed(
-                paths.processed_file("giro"), ionosonde_df
-            )
-            operation.verify_frame(paths.processed_file("giro"), ionosonde_df)
+            processor.save_processed(paths, ionosonde_df)
+            if report.output_path:
+                operation.verify_giro_station(paths, report.output_path)
     if ionosonde_df is not None and not ionosonde_df.empty:
         plot_ionosonde(
             ionosonde_df,

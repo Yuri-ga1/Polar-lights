@@ -7,6 +7,7 @@ at the storage boundary prevents every pipeline from inventing paths.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,6 +44,19 @@ class DataPaths:
     def processed_file(self, source: str) -> Path:
         self.processed.mkdir(parents=True, exist_ok=True)
         return self.processed / f"{source}.csv"
+
+    def giro_station_file(self, station: str) -> Path:
+        return self.processed / "giro" / self._giro_station_filename(station)
+
+    def giro_api_cache(self, station: str) -> Path:
+        return self.cache / "giro" / self._giro_station_filename(station)
+
+    @staticmethod
+    def _giro_station_filename(station: str) -> str:
+        code = station.strip().upper()
+        if not re.fullmatch(r"[A-Z0-9_]{5}", code):
+            raise ValueError(f"Invalid GIRO station code: {station!r}")
+        return f"{code}.csv"
 
     def map_file(self, product: str) -> Path:
         return self.map_dir(product) / f"{product}.h5"
