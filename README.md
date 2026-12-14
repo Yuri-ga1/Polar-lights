@@ -9,6 +9,8 @@ You can create the graphs you are interested. To do so, follow the link below. F
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Yuri-ga1/Polar-lights/blob/main/notebooks/00_examples_and_run.ipynb)
 
+[Open notebook 03 — AIA Synoptic in Colab](https://colab.research.google.com/github/Yuri-ga1/Polar-lights/blob/Solar-disk-plotter/notebooks/03_coronal_hole_aia_colab.ipynb)
+
 ## Installation (Poetry)
 1. Install Poetry (if not already installed).
 2. Install dependencies:

@@ -1,4 +1,4 @@
-"""Download one nearest AIA Synoptic 193 FITS beside each boundary TXT."""
+"""Download one nearest AIA Synoptic FITS beside each boundary TXT."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from itertools import islice
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from urllib.parse import urljoin, urlsplit
 
@@ -24,7 +24,6 @@ from app.solar.sdo import drms_time
 
 logger = logging.getLogger(__name__)
 BASE_URL = "https://jsoc1.stanford.edu/data/aia/synoptic/"
-IMAGE_NAME = re.compile(r"AIA(\d{8})_(\d{4})_0193\.fits")
 
 
 def boundary_time(path):
@@ -37,11 +36,23 @@ def boundary_time(path):
     raise ValueError(f"Missing Date(utime) in {path}")
 
 
-def boundary_files(directory):
-    """Yield immediately, visiting newer date directories first."""
+def boundary_files(directory, *, start_year=None, end_year=None, newest_first=True):
+    """Stream boundary files, optionally restricting top-level YYYY directories."""
+    directory = Path(directory)
+    filter_years = start_year is not None or end_year is not None
+    first_year = start_year if start_year is not None else 1
+    last_year = end_year if end_year is not None else 9999
     for folder, directories, filenames in os.walk(directory):
-        directories.sort(reverse=True)
-        for name in sorted(filenames, reverse=True):
+        directories.sort(reverse=newest_first)
+        if filter_years and Path(folder) == directory:
+            directories[:] = [
+                name
+                for name in directories
+                if re.fullmatch(r"[0-9]{4}", name)
+                and first_year <= int(name) <= last_year
+            ]
+            continue
+        for name in sorted(filenames, reverse=newest_first):
             if name.startswith("arm_ch_location_") and name.endswith(".txt"):
                 yield Path(folder) / name
 
@@ -57,11 +68,24 @@ class _Links(HTMLParser):
 
 
 class CoronalHoleAIADownloader:
-    def __init__(self, root="files", *, tolerance_seconds=60, session=None, pacer=None):
+    def __init__(
+        self,
+        root="files",
+        *,
+        tolerance_seconds=60,
+        wavelength=193,
+        session=None,
+        pacer=None,
+    ):
         if not math.isfinite(tolerance_seconds) or tolerance_seconds <= 0:
             raise ValueError("tolerance_seconds must be finite and positive")
+        if type(wavelength) is not int or not 1 <= wavelength <= 9999:
+            raise ValueError("wavelength must be an integer between 1 and 9999")
         self.root = Path(root).resolve()
         self.tolerance = tolerance_seconds
+        self.wavelength = wavelength
+        self._suffix = f"{wavelength:04d}.fits"
+        self._image_name = re.compile(r"AIA(\d{8})_(\d{4})_" + re.escape(self._suffix))
         self.session = session if session is not None else requests.Session()
         self._owned_session = session is None
         self._pacer = pacer if pacer is not None else ArchiveRequestPacer()
@@ -149,11 +173,12 @@ class CoronalHoleAIADownloader:
                 for href in parser.hrefs:
                     image_url = urljoin(url, href)
                     parsed = urlsplit(image_url)
-                    match = IMAGE_NAME.fullmatch(Path(parsed.path).name)
+                    path = PurePosixPath(parsed.path)
+                    match = self._image_name.fullmatch(path.name)
                     if (
                         not match
                         or parsed.netloc != directory.netloc
-                        or str(Path(parsed.path).parent) + "/" != directory.path
+                        or str(path.parent) + "/" != directory.path
                     ):
                         continue
                     try:
@@ -202,7 +227,7 @@ class CoronalHoleAIADownloader:
                     info = hdu.fileinfo()
                     if info is None or size < info["datLoc"] + info["datSpan"]:
                         return None
-                    if float(header.get("WAVELNTH", -1)) != 193:
+                    if float(header.get("WAVELNTH", -1)) != self.wavelength:
                         return None
                     observed = (
                         header.get("T_OBS")
@@ -217,9 +242,9 @@ class CoronalHoleAIADownloader:
         return None
 
     def _cached(self, source, target):
-        for path in source.parent.glob("AIA????????_????_0193.fits"):
+        for path in source.parent.glob(f"AIA????????_????_{self._suffix}"):
             if (
-                IMAGE_NAME.fullmatch(path.name)
+                self._image_name.fullmatch(path.name)
                 and self._fits_time(path, target) is not None
             ):
                 return path
@@ -240,17 +265,38 @@ class CoronalHoleAIADownloader:
             destination.unlink(missing_ok=True)
             raise
 
-    def download(self, *, data_dir=None, dry_run=False, limit=None):
+    def download(
+        self,
+        *,
+        data_dir=None,
+        dry_run=False,
+        limit=None,
+        start_year=None,
+        end_year=None,
+        newest_first=True,
+    ):
         """One streaming pass: a nearby hour listing and one selected FITS per TXT."""
         data_dir = Path(data_dir).resolve() if data_dir else self.root
         if not data_dir.is_dir():
             raise ValueError(f"Data directory does not exist: {data_dir}")
         if limit is not None and (not isinstance(limit, int) or limit < 1):
             raise ValueError("limit must be a positive integer")
+        for name, year in (("start_year", start_year), ("end_year", end_year)):
+            if year is not None and (type(year) is not int or not 1 <= year <= 9999):
+                raise ValueError(f"{name} must be an integer between 1 and 9999")
+        if start_year is not None and end_year is not None and start_year > end_year:
+            raise ValueError("start_year must be <= end_year")
         stats = {"downloaded": 0, "cached": 0, "planned": 0, "missing": 0, "errors": 0}
-        logger.info("AIA Synoptic 193 Å | папка границ КД: %s", data_dir)
+        logger.info(
+            "AIA Synoptic %d Å | папка границ КД: %s", self.wavelength, data_dir
+        )
         found = False
-        paths = boundary_files(data_dir)
+        paths = boundary_files(
+            data_dir,
+            start_year=start_year,
+            end_year=end_year,
+            newest_first=newest_first,
+        )
         for source in islice(paths, limit) if limit else paths:
             found = True
             try:
@@ -268,19 +314,24 @@ class CoronalHoleAIADownloader:
                 if dry_run:
                     stats["planned"] += 1
                     logger.info(
-                        "План: один *_0193.fits в пределах ±%g с, рядом с %s",
+                        "План: один *_%s в пределах ±%g с, рядом с %s",
+                        self._suffix,
                         self.tolerance,
                         source,
                     )
                     continue
-                self._pacer.context = f"AIA 193 | {target:%Y-%m-%d %H:%M:%S} UTC"
+                self._pacer.context = (
+                    f"AIA {self.wavelength} | {target:%Y-%m-%d %H:%M:%S} UTC"
+                )
                 logger.info(
                     "Ищем ближайший Synoptic FITS в пределах ±%g с", self.tolerance
                 )
                 candidates = self._candidates(target)
                 with TemporaryDirectory(prefix="polar-aia-") as temporary:
                     for stamp, url in candidates:
-                        destination = source.with_name(Path(urlsplit(url).path).name)
+                        destination = source.with_name(
+                            PurePosixPath(urlsplit(url).path).name
+                        )
                         logger.info(
                             "Скачиваем: %s | время в имени: %s UTC | отклонение: %+.0f с",
                             url,
@@ -310,7 +361,8 @@ class CoronalHoleAIADownloader:
                     else:
                         stats["missing"] += 1
                         logger.warning(
-                            "Нет подходящего AIA Synoptic 193 для %s UTC в пределах ±%g с",
+                            "Нет подходящего AIA Synoptic %d для %s UTC в пределах ±%g с",
+                            self.wavelength,
                             target.isoformat(),
                             self.tolerance,
                         )

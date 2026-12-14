@@ -28,7 +28,7 @@ def make_notebook(repo_ref="Solar-disk-plotter"):
         cell(
             "markdown",
             """
-        # AIA Synoptic 193 Å для границ корональных дыр
+        # AIA Synoptic для границ корональных дыр
 
         Выполните две ячейки: настройку окружения, затем загрузку.
         `files/` заменяется на `/content/drive/MyDrive/`; остальная структура та же.
@@ -38,6 +38,7 @@ def make_notebook(repo_ref="Solar-disk-plotter"):
         Это готовые FITS 1024×1024 уровня 1.5 с шагом 2 минуты; email и экспорт JSOC не нужны.
 
         В `REPO_REF` укажите ветку GitHub, из которой открыт ноутбук.
+        Диапазон лет, порядок обхода и канал AIA задаются в начале ячейки загрузки.
         """,
             "intro",
         ),
@@ -82,9 +83,13 @@ def make_notebook(repo_ref="Solar-disk-plotter"):
         import logging
         from app.solar.coronal_hole_aia_downloader import CoronalHoleAIADownloader
 
-        DATA_DIR = Path('/content/drive/MyDrive/solarmonitor/data/2026')
+        DATA_DIR = Path('/content/drive/MyDrive/solarmonitor/data')  # Папка с подпапками годов.
+        START_YEAR = 2023  # Включительно.
+        END_YEAR = None    # Включительно; None — по последний год на диске.
+        NEWEST_FIRST = True  # True — от новых к старым, False — наоборот.
+        WAVELENGTH = 211  # 211 → *_0211.fits; 193 → *_0193.fits.
         TOLERANCE_SECONDS = 60
-        LIMIT = None  # Например, 1 для одного файла; None — все файлы.
+        LIMIT = None  # Например, 1 для одного TXT; None — все TXT выбранных лет.
 
         logging.basicConfig(
             level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s',
@@ -94,8 +99,15 @@ def make_notebook(repo_ref="Solar-disk-plotter"):
         try:
             with CoronalHoleAIADownloader(
                 tolerance_seconds=TOLERANCE_SECONDS,
+                wavelength=WAVELENGTH,
             ) as downloader:
-                result = downloader.download(data_dir=DATA_DIR, limit=LIMIT)
+                result = downloader.download(
+                    data_dir=DATA_DIR,
+                    start_year=START_YEAR,
+                    end_year=END_YEAR,
+                    newest_first=NEWEST_FIRST,
+                    limit=LIMIT,
+                )
             print(f"Сохранено FITS: {result['downloaded']}; уже есть: {result['cached']}; нет кадра: {result['missing']}; ошибок: {result['errors']}")
         except KeyboardInterrupt:
             print('Остановлено. Для продолжения запустите эту ячейку снова.')
@@ -108,7 +120,7 @@ def make_notebook(repo_ref="Solar-disk-plotter"):
         Паузы между запросами сохранены. Сообщение о паузе не означает, что FITS уже сохранён.
         Дождитесь строки `СОХРАНЁН:` — в ней указан полный путь файла.
         Служебные файлы используются только во временной среде Colab и удаляются при завершении.
-        После обрыва сессии готовые FITS пропускаются. Сохраняются исходные имена `AIA..._0193.fits`.
+        После обрыва сессии готовые FITS выбранного канала пропускаются. Имена файлов из архива сохраняются.
         """,
             "resume",
         ),
