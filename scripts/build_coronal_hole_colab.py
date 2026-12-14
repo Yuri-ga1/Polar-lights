@@ -38,7 +38,7 @@ def make_notebook(repo_ref="Solar-disk-plotter"):
         Это готовые FITS 1024×1024 уровня 1.5 с шагом 2 минуты; email и экспорт JSOC не нужны.
 
         В `REPO_REF` укажите ветку GitHub, из которой открыт ноутбук.
-        Диапазон лет, порядок обхода и канал AIA задаются в начале ячейки загрузки.
+        Диапазон лет, порядок обхода, канал AIA и паузы между запросами задаются в начале ячейки загрузки.
         """,
             "intro",
         ),
@@ -81,6 +81,8 @@ def make_notebook(repo_ref="Solar-disk-plotter"):
             "code",
             """
         import logging
+
+        from app.solar.archive_request_pacer import ArchiveRequestPacer
         from app.solar.coronal_hole_aia_downloader import CoronalHoleAIADownloader
 
         DATA_DIR = Path('/content/drive/MyDrive/solarmonitor/data')  # Папка с подпапками годов.
@@ -91,15 +93,27 @@ def make_notebook(repo_ref="Solar-disk-plotter"):
         TOLERANCE_SECONDS = 60
         LIMIT = None  # Например, 1 для одного TXT; None — все TXT выбранных лет.
 
+        # Паузы между запросами к JSOC
+        DELAY_SECONDS = 10  # Базовый интервал, минимум 10 с; случайная добавка — до 50 %.
+        LONG_PAUSE_REQUESTS = (5, 15)  # Диапазон числа запросов до длинной паузы.
+        LONG_PAUSE_MINUTES = (5, 30)  # Диапазон длительности длинной паузы в минутах.
+
         logging.basicConfig(
             level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s',
             handlers=[logging.StreamHandler(sys.stdout)], force=True,
+        )
+
+        pacer = ArchiveRequestPacer(
+            delay_seconds=DELAY_SECONDS,
+            long_pause_requests=LONG_PAUSE_REQUESTS,
+            long_pause_seconds=tuple(minutes * 60 for minutes in LONG_PAUSE_MINUTES),
         )
 
         try:
             with CoronalHoleAIADownloader(
                 tolerance_seconds=TOLERANCE_SECONDS,
                 wavelength=WAVELENGTH,
+                pacer=pacer,
             ) as downloader:
                 result = downloader.download(
                     data_dir=DATA_DIR,
@@ -117,7 +131,10 @@ def make_notebook(repo_ref="Solar-disk-plotter"):
         cell(
             "markdown",
             """
-        Паузы между запросами сохранены. Сообщение о паузе не означает, что FITS уже сохранён.
+        Чтобы задать фиксированную длинную паузу, укажите одинаковые границы диапазонов.
+        Например, `(30, 30)` в `LONG_PAUSE_REQUESTS` и `(2, 2)` в `LONG_PAUSE_MINUTES` — 2 минуты каждые 30 запросов.
+
+        Сообщение о паузе не означает, что FITS уже сохранён.
         Дождитесь строки `СОХРАНЁН:` — в ней указан полный путь файла.
         Служебные файлы используются только во временной среде Colab и удаляются при завершении.
         После обрыва сессии готовые FITS выбранного канала пропускаются. Имена файлов из архива сохраняются.
