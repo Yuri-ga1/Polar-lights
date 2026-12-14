@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+import glob
 import os
 import re
-import glob
-from dataclasses import dataclass
-from datetime import date, datetime
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from typing import Optional, Union
@@ -13,17 +13,27 @@ import numpy as np
 import pandas as pd
 
 from app.base_classes.base_processor import BaseProcessor
+from app.ionosonde.ionosonde_downloader import IonosondeDownloader
+from app.logging_config import logged_stage
 from app.pipeline.datetime_range import (
     concat_dataframes,
     filter_dataframe_by_datetime_range,
-    iter_dates,
     validate_datetime_range,
 )
-
-from app.logging_config import logged_stage
 from app.storage.data_paths import DataPaths
 from app.storage.raw_retention import raw_locked
 from app.storage.timeseries import TimeSeriesStorage
+
+
+_RAW_WINDOW_NAME = re.compile(
+    r"[A-Z0-9_]{5}_foF2_hmF2_(\d{8})-(\d{8})_dmuf3000(?:_\d{8})?\.txt"
+)
+
+
+@dataclass
+class _CachedStation:
+    frames: list[pd.DataFrame] = field(default_factory=list)
+    covered_days: set[date] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -81,6 +91,43 @@ class IonosondeProcessor(BaseProcessor):
                 if self._is_non_empty_file(path):
                     return path
         return None
+
+    def _range_cache(
+        self, first_day: date, last_day: date, station: str | None
+    ) -> dict[str, _CachedStation]:
+        """Gather usable observations and days already requested from GIRO."""
+        cached: dict[str, _CachedStation] = {}
+        pattern = f"{station}_*.txt" if station else "*.txt"
+        requested_days = pd.date_range(first_day, last_day).date
+        from_time = pd.Timestamp(first_day)
+        until_time = pd.Timestamp(last_day + timedelta(days=1))
+        for path in sorted(glob.glob(self._full_path(pattern))):
+            name = Path(path).name
+            file_station = self._extract_station_code_from_path(path)
+            if file_station and name.startswith(f"{file_station}_backend_"):
+                continue
+            window = _RAW_WINDOW_NAME.fullmatch(name)
+            if window:
+                try:
+                    file_start, file_end = map(date.fromisoformat, window.groups())
+                except ValueError:
+                    continue
+                if file_end < first_day or file_start > last_day or file_end < file_start:
+                    continue
+            frame = self._read_raw(path, station or file_station)
+            if frame is None or not (code := frame.attrs.get("station_code")):
+                continue
+            source = cached.setdefault(code, _CachedStation())
+            times = frame["datetime"]
+            relevant = frame.loc[(times >= from_time) & (times < until_time)]
+            if not relevant.empty:
+                source.frames.append(relevant)
+            if window:
+                # The name records the query bounds, even if GIRO had no measurements on some days.
+                source.covered_days.update(day for day in requested_days if file_start <= day <= file_end)
+            else:
+                source.covered_days.update(relevant["datetime"].dt.date)
+        return cached
 
     # -------------------------
     # parsing helpers
@@ -229,6 +276,20 @@ class IonosondeProcessor(BaseProcessor):
             "lon": lon,
         }
 
+    def _read_raw(self, path: str, station: str | None) -> pd.DataFrame | None:
+        try:
+            raw = Path(path).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return None
+        metadata = self._extract_station_metadata(raw, path)
+        if station and metadata["code"] != station.strip().upper():
+            return None
+        frame = self._parse_downloaded_text(raw)
+        if frame.empty:
+            return None
+        frame.attrs.update({f"station_{key}": value for key, value in metadata.items()})
+        return frame
+
     @staticmethod
     def _compute_q_local_time_mean(
         df_window: pd.DataFrame,
@@ -262,8 +323,8 @@ class IonosondeProcessor(BaseProcessor):
 
         q_values = []
 
-        d0 = target_day - pd.Timedelta(days=days_range)
-        d1 = target_day + pd.Timedelta(days=days_range)
+        d0 = target_day - timedelta(days=days_range)
+        d1 = target_day + timedelta(days=days_range)
 
         for _, row in out.iterrows():
             tod = row["tod"]
@@ -310,25 +371,13 @@ class IonosondeProcessor(BaseProcessor):
 
         patterns = self._build_patterns(date_value=str(target_day), station=station)
         path = self._pick_existing_file(patterns)
-        if not self._is_non_empty_file(path):
+        if path is None or (df := self._read_raw(path, station)) is None:
             return None
+        return self._process_day(df, target_day, days_range)
 
-        try:
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                raw = f.read()
-        except Exception:
-            return None
-        
-        station_metadata = self._extract_station_metadata(raw, path)
-        if station and station_metadata["code"] != station.strip().upper():
-            return None
-
-        df = self._parse_downloaded_text(raw)
-        if df.empty:
-            return None
-
-        dt0 = pd.Timestamp(target_day) - pd.Timedelta(days=days_range)
-        dt1 = pd.Timestamp(target_day) + pd.Timedelta(days=days_range + 1)
+    def _process_day(self, df: pd.DataFrame, target_day: date, days_range: int) -> pd.DataFrame | None:
+        dt0 = pd.Timestamp(target_day - timedelta(days=days_range))
+        dt1 = pd.Timestamp(target_day + timedelta(days=days_range + 1))
         df_window = df[(df["datetime"] >= dt0) & (df["datetime"] < dt1)].copy()
         if not df_window["datetime"].dt.date.eq(target_day).any():
             return None
@@ -361,44 +410,60 @@ class IonosondeProcessor(BaseProcessor):
             .reset_index(drop=True)
         )
 
-        out.attrs["station_code"] = station_metadata.get("code")
-        out.attrs["station_name"] = station_metadata.get("name")
-        out.attrs["station_lat"] = station_metadata.get("lat")
-        out.attrs["station_lon"] = station_metadata.get("lon")
-
+        out.attrs.update(df.attrs)
         return out
 
     @logged_stage("processing", entry=False)
     @raw_locked
     def load_range(
         self,
-        start_datetime: Union[str, datetime, pd.Timestamp],
-        end_datetime: Union[str, datetime, pd.Timestamp],
-        station: Optional[str] = None,
+        start_datetime: str | datetime | pd.Timestamp,
+        end_datetime: str | datetime | pd.Timestamp,
+        station: str | None = None,
         days_range: int = 13,
-    ) -> Optional[pd.DataFrame]:
+        *,
+        downloader: IonosondeDownloader | None = None,
+    ) -> pd.DataFrame | None:
+        """Reuse local windows, or request the full padded range once if needed."""
         start_dt, end_dt = validate_datetime_range(start_datetime, end_datetime)
-
-        frames: list[pd.DataFrame | None] = []
-        attrs: dict | None = None
-        for date_str in iter_dates(start_dt, end_dt):
-            df = self.load(
-                target_date=date_str,
-                station=station,
-                days_range=days_range,
+        if days_range < 0:
+            raise ValueError("days_range must be non-negative")
+        padding = timedelta(days=days_range)
+        first_day, last_day = start_dt.date() - padding, end_dt.date() + padding
+        requested_days = set(pd.date_range(first_day, last_day).date)
+        station = station.strip().upper() if station else None
+        cached = self._range_cache(first_day, last_day, station)
+        if station is None:
+            available = [
+                code for code, source in cached.items()
+                if any(frame["datetime"].between(start_dt, end_dt).any() for frame in source.frames)
+            ]
+            # Prefer a complete local station to one that would need a download.
+            station = next(
+                (code for code in available if requested_days <= cached[code].covered_days),
+                available[0] if available else None,
             )
-            df = filter_dataframe_by_datetime_range(df, start_dt, end_dt)
-            if df is None or df.empty or not df.attrs.get("station_code"):
-                continue
-            if attrs is None:
-                attrs = dict(df.attrs)
-                station = attrs["station_code"]
-            frames.append(df)
 
-        out = concat_dataframes(frames)
-        if out is not None and attrs is not None:
-            out.attrs.update(attrs)
-        return out
+        source = cached.get(station, _CachedStation())
+        if downloader is not None and not requested_days <= source.covered_days:
+            report = downloader.download_range(
+                start_dt, end_dt, station=station, days_range=days_range
+            )
+            if report.output_path:
+                frame = self._read_raw(report.output_path, report.station)
+                if frame is not None:
+                    source = cached.get(report.station, source)
+                    source.frames.append(frame)
+
+        raw = concat_dataframes(source.frames)
+        if raw is None:
+            return None
+        raw.attrs.update(source.frames[-1].attrs)
+        result = concat_dataframes(
+            self._process_day(raw, day.date(), days_range)
+            for day in pd.date_range(start_dt.date(), end_dt.date())
+        )
+        return filter_dataframe_by_datetime_range(result, start_dt, end_dt)
 
     @staticmethod
     def save_processed(paths: DataPaths, frame: pd.DataFrame) -> Path:

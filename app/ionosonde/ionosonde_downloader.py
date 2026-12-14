@@ -4,16 +4,17 @@ import json
 import os
 import re
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 import requests
 
 from app.base_classes.base_downloader import BaseDownloader
-
-from app.logging_config import logged_stage, get_logger
+from app.logging_config import get_logger, logged_stage
+from app.pipeline.datetime_range import validate_datetime_range
 from app.storage.raw_retention import raw_locked
 
 logger = get_logger(__name__)
@@ -208,10 +209,8 @@ class IonosondeDownloader(BaseDownloader):
         resp = self._get_with_retries(url)
         return resp.text
 
-    def _parse_unique_days(self, data_text: str) -> Set[str]:
-        """Extract unique YYYY-MM-DD dates from GIRO response."""
-        unique_days: Set[str] = set()
-
+    @staticmethod
+    def _measurement_times(data_text: str) -> Iterable[datetime]:
         for line in data_text.splitlines():
             if not line or line.startswith("#"):
                 continue
@@ -223,11 +222,13 @@ class IonosondeDownloader(BaseDownloader):
             ts = parts[0]
             if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?", ts):
                 try:
-                    unique_days.add(datetime.fromisoformat(ts.replace("Z", "+00:00")).date().isoformat())
+                    yield datetime.fromisoformat(ts.removesuffix("Z"))
                 except ValueError:
                     continue
 
-        return unique_days
+    def _parse_unique_days(self, data_text: str) -> set[str]:
+        """Extract unique YYYY-MM-DD dates from GIRO response."""
+        return {stamp.date().isoformat() for stamp in self._measurement_times(data_text)}
 
     def _station_has_min_days(
         self,
@@ -329,24 +330,59 @@ class IonosondeDownloader(BaseDownloader):
             dmuf=dmuf,
         )
 
+    @logged_stage("download", entry=False)
+    @raw_locked
+    def download_range(
+        self,
+        start_datetime: str | datetime,
+        end_datetime: str | datetime,
+        *,
+        station: str | None = None,
+        days_range: int = 13,
+    ) -> StationDownloadReport:
+        """Save one response for the plotted range and its background days."""
+        start, end = validate_datetime_range(start_datetime, end_datetime)
+        if days_range < 0:
+            raise ValueError("days_range must be non-negative")
+        padding = timedelta(days=days_range)
+        d0, d1 = start.date() - padding, end.date() + padding
+        candidates = [station.strip().upper()] if station else self._list_all_stations()
+        for candidate in candidates:
+            report = self._download_for_station(
+                station=candidate,
+                center=None,
+                d0=d0,
+                d1=d1,
+                requested_days=(d1 - d0).days + 1,
+                min_days_present=1,
+                filename=None,
+                char_names=("foF2", "hmF2"),
+                dmuf=3000,
+                target_range=None if station else (start, end),
+            )
+            if station or report.output_path:
+                return report
+        raise RuntimeError(f"Не найдено ни одной станции с данными в диапазоне {start}–{end}.")
+
     def _download_for_station(
         self,
         station: str,
-        center: date,
+        center: date | None,
         d0: date,
         d1: date,
         requested_days: int,
         min_days_present: int,
-        filename: Optional[str],
+        filename: str | None,
         char_names: Iterable[str],
         dmuf: int,
+        target_range: tuple[datetime, datetime] | None = None,
     ) -> StationDownloadReport:
         """Download data for explicitly selected station."""
         if filename is None:
+            center_suffix = f"_{center:%Y%m%d}" if center is not None else ""
             filename_local = (
                 f"{station}_{'_'.join(char_names)}_"
-                f"{d0:%Y%m%d}-{d1:%Y%m%d}_dmuf{dmuf}_"
-                f"{center.strftime('%Y%m%d')}.txt"
+                f"{d0:%Y%m%d}-{d1:%Y%m%d}_dmuf{dmuf}{center_suffix}.txt"
             )
         else:
             root, ext = os.path.splitext(filename)
@@ -354,55 +390,56 @@ class IonosondeDownloader(BaseDownloader):
             filename_local = f"{root}_{station}{ext}"
 
         existing_file = self._get_existing_file(filename_local)
+        downloaded_days = 0
         if existing_file:
             try:
-                cached_days = self._parse_unique_days(Path(existing_file).read_text(encoding="utf-8"))
+                text = Path(existing_file).read_text(encoding="utf-8")
+                cached_days = self._parse_unique_days(text)
+                downloaded_days = sum(d0.isoformat() <= day <= d1.isoformat() for day in cached_days)
             except (OSError, UnicodeError):
-                cached_days = set()
-            cached_days = {day for day in cached_days if d0.isoformat() <= day <= d1.isoformat()}
-            if cached_days and len(cached_days) >= min_days_present:
+                existing_file = None
+            if not downloaded_days or downloaded_days < min_days_present:
+                existing_file = None
+
+        if not existing_file:
+            from_dt = datetime.combine(d0, datetime.min.time())
+            to_dt = datetime.combine(d1, datetime.max.time().replace(microsecond=0))
+            try:
+                text = self._fetch_data_text(station, from_dt, to_dt, char_names, dmuf)
+            except TemporaryNetworkError as exc:
                 return StationDownloadReport(
                     station=station,
                     start=d0,
                     end=d1,
                     requested_days=requested_days,
-                    downloaded_days=len(cached_days),
-                    output_path=existing_file,
-                    skipped_reason=None,
+                    downloaded_days=0,
+                    output_path=None,
+                    skipped_reason=f"Временная сетевая ошибка при загрузке данных: {exc}",
                 )
+            except Exception as exc:
+                return StationDownloadReport(
+                    station=station,
+                    start=d0,
+                    end=d1,
+                    requested_days=requested_days,
+                    downloaded_days=0,
+                    output_path=None,
+                    skipped_reason=f"Ошибка загрузки данных: {exc}",
+                )
+            downloaded_days = len(self._parse_unique_days(text))
 
-        from_dt = datetime.combine(d0, datetime.min.time())
-        to_dt = datetime.combine(d1, datetime.max.time().replace(microsecond=0))
-
-        try:
-            text = self._fetch_data_text(station, from_dt, to_dt, char_names, dmuf)
-
-        except TemporaryNetworkError as exc:
-            return StationDownloadReport(
-                station=station,
-                start=d0,
-                end=d1,
-                requested_days=requested_days,
-                downloaded_days=0,
-                output_path=None,
-                skipped_reason=f"Временная сетевая ошибка при загрузке данных: {exc}",
+        skipped_reason = None
+        if not downloaded_days or downloaded_days < min_days_present:
+            skipped_reason = (
+                f"Недостаточно данных в окне (downloaded_days={downloaded_days} "
+                f"< min_days_present={min_days_present})"
             )
+        elif target_range is not None:
+            start, end = target_range
+            if not any(start <= stamp <= end for stamp in self._measurement_times(text)):
+                skipped_reason = "Нет данных в интервале построения."
 
-        except Exception as exc:
-            return StationDownloadReport(
-                station=station,
-                start=d0,
-                end=d1,
-                requested_days=requested_days,
-                downloaded_days=0,
-                output_path=None,
-                skipped_reason=f"Ошибка загрузки данных: {exc}",
-            )
-
-        unique_days = self._parse_unique_days(text)
-        downloaded_days = len(unique_days)
-
-        if not unique_days or downloaded_days < min_days_present:
+        if skipped_reason:
             return StationDownloadReport(
                 station=station,
                 start=d0,
@@ -410,13 +447,10 @@ class IonosondeDownloader(BaseDownloader):
                 requested_days=requested_days,
                 downloaded_days=downloaded_days,
                 output_path=None,
-                skipped_reason=(
-                    f"Недостаточно данных в окне (downloaded_days={downloaded_days} "
-                    f"< min_days_present={min_days_present})"
-                ),
+                skipped_reason=skipped_reason,
             )
 
-        out_path = self._write_text_file(filename_local, text)
+        out_path = existing_file or self._write_text_file(filename_local, text)
 
         return StationDownloadReport(
             station=station,
