@@ -32,7 +32,8 @@ def make_notebook(repo_ref="Solar-disk-plotter"):
 
         Выполните две ячейки: настройку окружения, затем загрузку.
         `files/` заменяется на `/content/drive/MyDrive/`; остальная структура та же.
-        На Google Drive сохраняется только FITS рядом с соответствующим `arm_ch_location_*.txt`.
+        FITS сохраняется рядом с соответствующим `arm_ch_location_*.txt`.
+        В `missing_aia.json` рядом с `missing.txt` записывается время наблюдений (UTC), для которых не нашлось кадра AIA.
         Готовый FITS проверяется при обработке его файла границ и повторно не скачивается.
         Источник: `https://jsoc1.stanford.edu/data/aia/synoptic/`.
         Это готовые FITS 1024×1024 уровня 1.5 с шагом 2 минуты; email и экспорт JSOC не нужны.
@@ -121,6 +122,7 @@ def make_notebook(repo_ref="Solar-disk-plotter"):
                     end_year=END_YEAR,
                     newest_first=NEWEST_FIRST,
                     limit=LIMIT,
+                    record_missing=True,
                 )
             print(f"Сохранено FITS: {result['downloaded']}; уже есть: {result['cached']}; нет кадра: {result['missing']}; ошибок: {result['errors']}")
         except KeyboardInterrupt:
@@ -136,8 +138,10 @@ def make_notebook(repo_ref="Solar-disk-plotter"):
 
         Сообщение о паузе не означает, что FITS уже сохранён.
         Дождитесь строки `СОХРАНЁН:` — в ней указан полный путь файла.
-        Служебные файлы используются только во временной среде Colab и удаляются при завершении.
+        FITS проверяются во временной среде Colab перед копированием на Google Drive.
         После обрыва сессии готовые FITS выбранного канала пропускаются. Имена файлов из архива сохраняются.
+        `missing_aia.json` обновляется по ходу работы для выбранной длины волны.
+        Когда подходящий FITS найден, соответствующая запись удаляется из отчёта.
         """,
             "resume",
         ),

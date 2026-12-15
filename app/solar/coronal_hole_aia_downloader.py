@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import os
@@ -18,6 +19,7 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 from astropy.io import fits
+from filelock import FileLock
 
 from app.solar.archive_request_pacer import ArchiveRequestPacer
 from app.solar.sdo import drms_time
@@ -252,7 +254,7 @@ class CoronalHoleAIADownloader:
 
     @staticmethod
     def _copy_fits(source, destination):
-        # Only the final FITS is written to the data directory, with no new folders.
+        # Only the final FITS is written next to the boundary file.
         try:
             shutil.copyfile(source, destination)
             with source.open("rb") as original, destination.open("rb") as saved:
@@ -265,6 +267,46 @@ class CoronalHoleAIADownloader:
             destination.unlink(missing_ok=True)
             raise
 
+    def _update_missing_report(self, path, target=None, *, missing=False):
+        channel = str(self.wavelength)
+        with FileLock(path.with_name(f".{path.name}.lock"), timeout=30):
+            try:
+                report = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                report = {}
+            if not isinstance(report, dict):
+                raise TypeError(f"{path} must contain a JSON object")
+            dates = report.get(channel, [])
+            if not isinstance(dates, list) or not all(
+                isinstance(date, str) for date in dates
+            ):
+                raise TypeError(
+                    f"{path}: expected a list of timestamps for {channel} Å"
+                )
+
+            updated = set(dates)
+            if target is not None:
+                timestamp = target.isoformat(timespec="seconds").replace("+00:00", "Z")
+                if missing:
+                    updated.add(timestamp)
+                else:
+                    updated.discard(timestamp)
+            sorted_dates = sorted(updated)
+            if report.get(channel) == sorted_dates:
+                return
+            report[channel] = sorted_dates
+
+            temporary = path.with_name(f".{path.name}.part")
+            try:
+                with temporary.open("w", encoding="utf-8") as stream:
+                    json.dump(report, stream, indent=2, sort_keys=True)
+                    stream.write("\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+
     def download(
         self,
         *,
@@ -274,6 +316,7 @@ class CoronalHoleAIADownloader:
         start_year=None,
         end_year=None,
         newest_first=True,
+        record_missing=False,
     ):
         """One streaming pass: a nearby hour listing and one selected FITS per TXT."""
         data_dir = Path(data_dir).resolve() if data_dir else self.root
@@ -290,6 +333,11 @@ class CoronalHoleAIADownloader:
         logger.info(
             "AIA Synoptic %d Å | папка границ КД: %s", self.wavelength, data_dir
         )
+        report_path = (
+            data_dir / "missing_aia.json" if record_missing and not dry_run else None
+        )
+        if report_path is not None:
+            self._update_missing_report(report_path)
         found = False
         paths = boundary_files(
             data_dir,
@@ -299,6 +347,7 @@ class CoronalHoleAIADownloader:
         )
         for source in islice(paths, limit) if limit else paths:
             found = True
+            missing = None
             try:
                 target = boundary_time(source)
                 logger.info(
@@ -308,6 +357,7 @@ class CoronalHoleAIADownloader:
                 )
                 cached = self._cached(source, target)
                 if cached is not None:
+                    missing = False
                     stats["cached"] += 1
                     logger.info("Уже скачан, пропускаем: %s", cached)
                     continue
@@ -349,6 +399,7 @@ class CoronalHoleAIADownloader:
                             )
                             continue
                         self._copy_fits(raw, destination)
+                        missing = False
                         stats["downloaded"] += 1
                         logger.info(
                             "СОХРАНЁН: %s | %.1f МиБ | кадр: %s UTC | отклонение: %+.3f с",
@@ -359,6 +410,7 @@ class CoronalHoleAIADownloader:
                         )
                         break
                     else:
+                        missing = True
                         stats["missing"] += 1
                         logger.warning(
                             "Нет подходящего AIA Synoptic %d для %s UTC в пределах ±%g с",
@@ -371,6 +423,9 @@ class CoronalHoleAIADownloader:
             ):  # Retry failed dates on the next run; continue other files.
                 stats["errors"] += 1
                 logger.exception("AIA НЕ СОХРАНЁН для %s", source)
+            finally:
+                if report_path is not None and missing is not None:
+                    self._update_missing_report(report_path, target, missing=missing)
         if not found:
             logger.warning("Файлы arm_ch_location_*.txt не найдены в %s", data_dir)
         return stats

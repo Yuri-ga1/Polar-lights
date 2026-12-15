@@ -2,3 +2,4 @@
 requests>=2.32.5,<3
 numpy>=2,<3
 astropy>=6.1,<8
+filelock>=3.16,<4
