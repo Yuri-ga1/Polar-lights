@@ -10,11 +10,16 @@ import cartopy.feature as cfeature
 import matplotlib.pyplot as plt
 import pandas as pd
 from matplotlib.colors import is_color_like, to_rgba
-from matplotlib.lines import Line2D
 from matplotlib.patches import Wedge
-from shapely.geometry import LineString, Polygon, box
+from shapely import get_parts, line_merge
+from shapely.geometry import LineString, MultiLineString, Polygon, box
 
 from app.logging_config import get_logger, logged_stage
+from app.visualization.aurora_map_annotations import (
+    GeomagneticLabels,
+    GeomagneticLine,
+    add_aurora_legend,
+)
 from app.visualization.color_utils import get_dominant_color
 from app.visualization.geo_utils import geomagnetic_lines, solar_terminator
 from app.visualization.plot_settings import POINT_RADIUS
@@ -162,42 +167,37 @@ def _normalize_geomagnetic_levels(levels: Sequence[float]) -> list[float]:
     return sorted({float(level) for level in levels})
 
 
-def _visible_geomagnetic_handles(ax, time, levels, visible_area) -> list[Line2D]:
+def _draw_geomagnetic_lines(ax, time, levels, visible_area, label_lines) -> list[GeomagneticLine]:
     nonzero = [level for level in levels if level != 0]
     styles = dict(zip(nonzero, cycle(_GEOMAGNETIC_DASHES), strict=False))
-    color = "orange"
     equator, contours = geomagnetic_lines(
         ax,
         date=time,
         levels=nonzero,
-        color=color,
         show_equator=0 in levels,
         linestyles=list(styles.values()),
     )
-    handles = []
+    lines = []
     for contour in (equator, contours):
         if contour is None:
             continue
+        # Labelled contours are drawn as clipped segments with gaps at export time.
+        if label_lines:
+            contour.set_visible(False)
         to_map = contour.get_transform() - ax.transData
         for level, path in zip(contour.levels, contour.get_paths(), strict=True):
             segments = to_map.transform_path(path).to_polygons(closed_only=False)
-            if not any(
-                len(segment) > 1 and visible_area.intersection(LineString(segment)).length > 0
-                for segment in segments
-            ):
-                continue
-            label = f"Geomagnetic latitude {level:+g}°" if level else "Geomagnetic equator (0°)"
-            handles.append(
-                Line2D(
-                    [],
-                    [],
-                    label=label,
-                    color=color,
-                    linestyle=styles.get(level, "-"),
-                    linewidth=1.2 if level else 2.0,
-                )
-            )
-    return handles
+            fragments = [
+                fragment
+                for segment in segments if len(segment) > 1
+                for fragment in get_parts(visible_area.intersection(LineString(segment)))
+                if isinstance(fragment, LineString) and fragment.length > 0
+            ]
+            if fragments:
+                # The contour's start vertex can split a single visible fragment.
+                merged = line_merge(MultiLineString(fragments))
+                lines.append(GeomagneticLine(level, styles.get(level, "-"), list(get_parts(merged))))
+    return lines
 
 
 @logged_stage("plot", entry=True)
@@ -211,6 +211,8 @@ def plot_aurora_observations_on_ax(
     show_terminator: bool = True,
     point_radius: float = POINT_RADIUS,
     legend_fontsize: float = DEFAULT_AURORA_LEGEND_FONTSIZE,
+    show_legend: bool = True,
+    show_geomagnetic_labels: bool = True,
     map_projection: str | None = None,
     projection: str | None = None,
     map_focus: str | None = DEFAULT_AURORA_MAP_FOCUS,
@@ -246,11 +248,9 @@ def plot_aurora_observations_on_ax(
     if show_terminator:
         solar_terminator(ax, time=time, color="black", alpha=0.35)
 
-    handles, labels = ax.get_legend_handles_labels()
+    lines = []
     if show_geomagnetic_equator and levels:
-        geomagnetic_handles = _visible_geomagnetic_handles(ax, time, levels, visible_area)
-        handles.extend(geomagnetic_handles)
-        labels.extend(handle.get_label() for handle in geomagnetic_handles)
+        lines = _draw_geomagnetic_lines(ax, time, levels, visible_area, show_geomagnetic_labels)
 
     legend_colors = {}
     geographic = ccrs.PlateCarree()
@@ -281,54 +281,16 @@ def plot_aurora_observations_on_ax(
                 transform=geographic,
             )
             ax.add_patch(wedge)
-            if facecolor not in legend_colors:
+            if show_legend and facecolor not in legend_colors:
                 to_map = wedge.get_transform() - ax.transData
                 polygons = to_map.transform_path(wedge.get_path()).to_polygons()
                 if any(visible_area.intersection(Polygon(polygon)).area > 0 for polygon in polygons):
                     legend_colors[facecolor] = None
 
-    if legend_colors:
-        handles.append(MulticolorPatch(list(legend_colors)))
-        labels.append("Aurora observations")
+    legend = add_aurora_legend(ax, lines, legend_colors, legend_fontsize) if show_legend else None
+    if show_geomagnetic_labels and lines:
+        ax.add_artist(GeomagneticLabels(lines, visible_area, legend))
 
-    if handles:
-        ax.legend(
-            handles=handles,
-            labels=labels,
-            loc="lower left",
-            handler_map={MulticolorPatch: MulticolorPatchHandler()},
-            handlelength=3.0,
-            handleheight=1.5,
-            fontsize=legend_fontsize,
-        )
-
-class MulticolorPatch(object):
-        def __init__(self, colors):
-            self.colors = colors
-
-class MulticolorPatchHandler(object):
-    def legend_artist(self, legend, orig_handle, fontsize, handlebox):
-        width, height = handlebox.width, handlebox.height
-        cx, cy = width/2 - handlebox.xdescent, height/2 - handlebox.ydescent
-        radius = min(width, height) / 2
-        n = len(orig_handle.colors)
-        angle_per_sector = 360 / n
-        wedges = []
-
-        for i, c in enumerate(orig_handle.colors):
-            wedge = Wedge(
-                (cx, cy),
-                radius,
-                i * angle_per_sector,
-                (i + 1) * angle_per_sector,
-                facecolor=c,
-                edgecolor='black',
-                linewidth=0.5
-            )
-            wedges.append(wedge)
-            handlebox.add_artist(wedge)
-
-        return wedges
 
 class AuroraMapPlotter:
     def __init__(
@@ -345,6 +307,8 @@ class AuroraMapPlotter:
         point_radius: float = POINT_RADIUS,
         legend_fontsize: float = DEFAULT_AURORA_LEGEND_FONTSIZE,
         geomagnetic_levels: Sequence[float] = DEFAULT_AURORA_GEOMAGNETIC_LEVELS,
+        show_legend: bool = True,
+        show_geomagnetic_labels: bool = True,
     ):
         self.csv_path = csv_path
         self.save_path = save_path
@@ -356,6 +320,8 @@ class AuroraMapPlotter:
         self.point_radius = point_radius
         self.legend_fontsize = legend_fontsize
         self.geomagnetic_levels = geomagnetic_levels
+        self.show_legend = show_legend
+        self.show_geomagnetic_labels = show_geomagnetic_labels
 
         self.df = pd.read_csv(csv_path)
         self.df["date"] = pd.to_datetime(self.df["date"], errors="coerce")
@@ -383,6 +349,8 @@ class AuroraMapPlotter:
             show_terminator=self.show_terminator,
             point_radius=self.point_radius,
             legend_fontsize=self.legend_fontsize,
+            show_legend=self.show_legend,
+            show_geomagnetic_labels=self.show_geomagnetic_labels,
             map_projection=resolved_projection_name,
             map_focus=self.map_focus if map_focus is None else map_focus,
             map_extent=self.map_extent if map_extent is None else map_extent,

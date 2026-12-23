@@ -80,6 +80,8 @@ def run_observation_workflow(
     point_radius: float = POINT_RADIUS,
     legend_fontsize: float = DEFAULT_AURORA_LEGEND_FONTSIZE,
     geomagnetic_levels: Sequence[float] = DEFAULT_AURORA_GEOMAGNETIC_LEVELS,
+    show_legend: bool = True,
+    show_geomagnetic_labels: bool = True,
 ) -> list[dict[str, str]]:
     """Run the observation workflow for a single date.
 
@@ -112,6 +114,10 @@ def run_observation_workflow(
         Legend font size in typographic points.
     geomagnetic_levels : sequence of float, optional
         Signed dip latitudes to plot. Include 0 for the equator or pass [] for no lines.
+    show_legend : bool, optional
+        Show the compact legend for visible lines and observations.
+    show_geomagnetic_labels : bool, optional
+        Label visible fragments of geomagnetic lines on the map.
 
     Returns
     -------
@@ -174,6 +180,8 @@ def run_observation_workflow(
         point_radius=point_radius,
         legend_fontsize=legend_fontsize,
         geomagnetic_levels=geomagnetic_levels,
+        show_legend=show_legend,
+        show_geomagnetic_labels=show_geomagnetic_labels,
     )
 
     resolved_plot_time = plot_time or find_peak_aurora_time(
