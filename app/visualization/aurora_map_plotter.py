@@ -361,5 +361,5 @@ class AuroraMapPlotter:
         if self.save_path is None:
             plt.show()
         else:
-            plt.savefig(self.save_path)
+            fig.savefig(self.save_path, bbox_inches="tight", pad_inches=0.1)
             get_logger(__name__).info("Plot saved", extra={"event": "plot_saved", "context": {"path": self.save_path}})
