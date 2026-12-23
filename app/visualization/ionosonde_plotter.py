@@ -251,8 +251,9 @@ def plot_ionosonde(
                 show_extrema=show_extrema,
             )
 
+        ax.axhline(0, color="0.35", linewidth=1.0, zorder=1.8)
         ax.set_title(panel_letters[i], loc="left", x=0.0125, y=0.8, weight="bold")
-        ax.tick_params(axis="x", labelbottom=True, pad=20)
+        ax.tick_params(axis="x", labelbottom=ax is axes[-1], pad=20)
 
     if use_exact_range or comparison:
         locator = mdates.AutoDateLocator(minticks=4, maxticks=9)
@@ -282,8 +283,9 @@ def plot_ionosonde(
         fig.suptitle("Ionosonde comparison", fontweight="bold")
         fig.legend(
             handles=[station_lines[station] for station in plotted_stations],
-            loc="outside upper center",
+            loc="outside lower center",
             ncols=min(5, len(plotted_stations)),
+            borderaxespad=0.15,
         )
         fig.align_ylabels(axes)
         station_suffix = re.sub(r"[^A-Za-z0-9_-]", "_", "_".join(plotted_stations))
