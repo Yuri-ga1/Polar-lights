@@ -1,23 +1,38 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import date, datetime
+from itertools import cycle
+from numbers import Real
 
-import pandas as pd
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
 import matplotlib.pyplot as plt
+import pandas as pd
+from matplotlib.colors import is_color_like, to_rgba
+from matplotlib.lines import Line2D
 from matplotlib.patches import Wedge
+from shapely.geometry import LineString, Polygon, box
 
-from app.visualization.geo_utils import geomagnetic_lines, solar_terminator
+from app.logging_config import get_logger, logged_stage
 from app.visualization.color_utils import get_dominant_color
+from app.visualization.geo_utils import geomagnetic_lines, solar_terminator
 from app.visualization.plot_settings import POINT_RADIUS
 from app.visualization.plot_utils import apply_map_extent, resolve_map_projection
-
-from app.logging_config import logged_stage, get_logger
 
 EUROPE_MAP_EXTENT = (-25.0, 45.0, 30.0, 75.0)
 AMERICA_MAP_EXTENT = (-170.0, -30.0, 15.0, 75.0)
 DEFAULT_AURORA_MAP_FOCUS = "europe"
+DEFAULT_AURORA_LEGEND_FONTSIZE = 24
+DEFAULT_AURORA_GEOMAGNETIC_LEVELS = (-30.0, 0.0, 30.0)
+_GEOMAGNETIC_DASHES = (
+    (0, (5, 2)),
+    (0, (5, 2, 1, 2)),
+    (0, (1, 2)),
+    (0, (5, 2, 1, 2, 1, 2)),
+    (0, (3, 3)),
+    (0, (7, 2, 3, 2)),
+)
 AURORA_MAP_FOCUSES = {
     "europe": EUROPE_MAP_EXTENT,
     "america": AMERICA_MAP_EXTENT,
@@ -136,6 +151,55 @@ def find_peak_aurora_time(
     return peak_time.to_pydatetime()
 
 
+def _normalize_geomagnetic_levels(levels: Sequence[float]) -> list[float]:
+    if any(
+        isinstance(level, bool)
+        or not isinstance(level, Real)
+        or not -90 <= level <= 90
+        for level in levels
+    ):
+        raise ValueError("Geomagnetic latitudes must be finite numbers between -90 and 90.")
+    return sorted({float(level) for level in levels})
+
+
+def _visible_geomagnetic_handles(ax, time, levels, visible_area) -> list[Line2D]:
+    nonzero = [level for level in levels if level != 0]
+    styles = dict(zip(nonzero, cycle(_GEOMAGNETIC_DASHES), strict=False))
+    color = "orange"
+    equator, contours = geomagnetic_lines(
+        ax,
+        date=time,
+        levels=nonzero,
+        color=color,
+        show_equator=0 in levels,
+        linestyles=list(styles.values()),
+    )
+    handles = []
+    for contour in (equator, contours):
+        if contour is None:
+            continue
+        to_map = contour.get_transform() - ax.transData
+        for level, path in zip(contour.levels, contour.get_paths(), strict=True):
+            segments = to_map.transform_path(path).to_polygons(closed_only=False)
+            if not any(
+                len(segment) > 1 and visible_area.intersection(LineString(segment)).length > 0
+                for segment in segments
+            ):
+                continue
+            label = f"Geomagnetic latitude {level:+g}°" if level else "Geomagnetic equator (0°)"
+            handles.append(
+                Line2D(
+                    [],
+                    [],
+                    label=label,
+                    color=color,
+                    linestyle=styles.get(level, "-"),
+                    linewidth=1.2 if level else 2.0,
+                )
+            )
+    return handles
+
+
 @logged_stage("plot", entry=True)
 def plot_aurora_observations_on_ax(
     ax: plt.Axes,
@@ -143,8 +207,10 @@ def plot_aurora_observations_on_ax(
     *,
     time: datetime,
     show_geomagnetic_equator: bool = True,
+    geomagnetic_levels: Sequence[float] = DEFAULT_AURORA_GEOMAGNETIC_LEVELS,
     show_terminator: bool = True,
     point_radius: float = POINT_RADIUS,
+    legend_fontsize: float = DEFAULT_AURORA_LEGEND_FONTSIZE,
     map_projection: str | None = None,
     projection: str | None = None,
     map_focus: str | None = DEFAULT_AURORA_MAP_FOCUS,
@@ -155,6 +221,7 @@ def plot_aurora_observations_on_ax(
         raise ValueError("time must not be None")
     if df is None or df.empty:
         raise ValueError("Aurora dataframe is empty")
+    levels = _normalize_geomagnetic_levels(geomagnetic_levels)
 
     data = df.copy()
     data["date"] = pd.to_datetime(data.get("date"), errors="coerce")
@@ -167,6 +234,10 @@ def plot_aurora_observations_on_ax(
     resolved_extent = resolve_aurora_map_extent(map_focus, map_extent)
     if resolved_extent is not None:
         ax.set_extent(resolved_extent, crs=ccrs.PlateCarree())
+    left, right = ax.get_xlim()
+    bottom, top = ax.get_ylim()
+    # A polar projection may also clip within the rectangular axis limits.
+    visible_area = ax.projection.domain.intersection(box(left, bottom, right, top))
     ax.add_feature(cfeature.LAND, facecolor="lightgray")
     ax.add_feature(cfeature.OCEAN, facecolor="white")
     ax.add_feature(cfeature.COASTLINE, linewidth=0.7)
@@ -175,76 +246,61 @@ def plot_aurora_observations_on_ax(
     if show_terminator:
         solar_terminator(ax, time=time, color="black", alpha=0.35)
 
-    if show_geomagnetic_equator:
-        geomagnetic_lines(ax=ax, date=time, color="orange")
-        ax.plot([], [], color="orange", linewidth=2.0, label="Geomagnetic equator (0°)")
-        ax.plot([], [], color="orange", linestyle="--", linewidth=1.2, label="Geomagnetic ±30°")
+    handles, labels = ax.get_legend_handles_labels()
+    if show_geomagnetic_equator and levels:
+        geomagnetic_handles = _visible_geomagnetic_handles(ax, time, levels, visible_area)
+        handles.extend(geomagnetic_handles)
+        labels.extend(handle.get_label() for handle in geomagnetic_handles)
 
+    legend_colors = {}
+    geographic = ccrs.PlateCarree()
     for _, row in data.iterrows():
         x, y = row["lon"], row["lat"]
         colors = row.get("colors")
 
-        if pd.isna(colors):
-            continue
-
         if isinstance(colors, str):
-            colors = [c.strip() for c in colors.split(";") if c.strip()]
-        elif isinstance(colors, (list, tuple, set)):
-            colors = [str(c).strip() for c in colors if str(c).strip()]
-        else:
-            colors = [str(colors).strip()] if str(colors).strip() else []
+            colors = colors.split(";")
+        elif not isinstance(colors, (list, tuple, set)):
+            colors = [colors]
 
-        colors = [
-            color
-            for color in colors
-            if color.lower() not in {"unknown", "unk", "none", "nan", ""}
-        ]
+        colors = [get_dominant_color(str(color).strip()) for color in colors]
+        colors = [to_rgba(color) for color in colors if is_color_like(color)]
+        colors = [color for color in colors if color[3] > 0]
 
         if not colors:
             continue
 
         angle_per_sector = 360 / len(colors)
-        for i, color in enumerate(colors):
-            facecolor = get_dominant_color(color)
-
-            if str(facecolor).lower() in {"unknown", "unk", "none", "nan", ""}:
-                continue
-
+        for i, facecolor in enumerate(colors):
             wedge = Wedge(
                 (x, y),
                 point_radius,
                 i * angle_per_sector,
                 (i + 1) * angle_per_sector,
                 facecolor=facecolor,
-                transform=ccrs.PlateCarree(),
+                transform=geographic,
             )
             ax.add_patch(wedge)
+            if facecolor not in legend_colors:
+                to_map = wedge.get_transform() - ax.transData
+                polygons = to_map.transform_path(wedge.get_path()).to_polygons()
+                if any(visible_area.intersection(Polygon(polygon)).area > 0 for polygon in polygons):
+                    legend_colors[facecolor] = None
 
-    # --- Легенда для точек наблюдения ---
-    handles, labels = ax.get_legend_handles_labels()
+    if legend_colors:
+        handles.append(MulticolorPatch(list(legend_colors)))
+        labels.append("Aurora observations")
 
-    colors_series = df["colors"].dropna().apply(lambda s: s.split(";") if isinstance(s, str) else s)
-
-    legend_colors = max(colors_series, key=len)
-    legend_colors = legend_colors[:7]
-
-    # создаем объект для многокрасочной легенды
-    auroras_patch = MulticolorPatch(legend_colors)
-
-    # добавляем в handles и labels
-    handles.append(auroras_patch)
-    labels.append("Auroras")
-
-    # создаем легенду с кастомным handler
-    ax.legend(
-        handles=handles,
-        labels=labels,
-        loc="lower left",
-        handler_map={MulticolorPatch: MulticolorPatchHandler()},
-        handlelength=1.5,
-        handleheight=1.5,
-        fontsize=24
-    )
+    if handles:
+        ax.legend(
+            handles=handles,
+            labels=labels,
+            loc="lower left",
+            handler_map={MulticolorPatch: MulticolorPatchHandler()},
+            handlelength=3.0,
+            handleheight=1.5,
+            fontsize=legend_fontsize,
+        )
 
 class MulticolorPatch(object):
         def __init__(self, colors):
@@ -285,6 +341,10 @@ class AuroraMapPlotter:
         projection: str | None = None,
         map_focus: str | None = DEFAULT_AURORA_MAP_FOCUS,
         map_extent: tuple[float, float, float, float] | list[float] | None = None,
+        *,
+        point_radius: float = POINT_RADIUS,
+        legend_fontsize: float = DEFAULT_AURORA_LEGEND_FONTSIZE,
+        geomagnetic_levels: Sequence[float] = DEFAULT_AURORA_GEOMAGNETIC_LEVELS,
     ):
         self.csv_path = csv_path
         self.save_path = save_path
@@ -293,6 +353,9 @@ class AuroraMapPlotter:
         self.map_projection = map_projection or projection
         self.map_focus = map_focus
         self.map_extent = map_extent
+        self.point_radius = point_radius
+        self.legend_fontsize = legend_fontsize
+        self.geomagnetic_levels = geomagnetic_levels
 
         self.df = pd.read_csv(csv_path)
         self.df["date"] = pd.to_datetime(self.df["date"], errors="coerce")
@@ -316,8 +379,10 @@ class AuroraMapPlotter:
             self.df,
             time=time,
             show_geomagnetic_equator=self.show_geomagnetic_equator,
+            geomagnetic_levels=self.geomagnetic_levels,
             show_terminator=self.show_terminator,
-            point_radius=POINT_RADIUS,
+            point_radius=self.point_radius,
+            legend_fontsize=self.legend_fontsize,
             map_projection=resolved_projection_name,
             map_focus=self.map_focus if map_focus is None else map_focus,
             map_extent=self.map_extent if map_extent is None else map_extent,

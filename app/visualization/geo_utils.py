@@ -17,17 +17,22 @@ def _dip_latitude(Be, Bn, Bu):
 def geomagnetic_lines(
     ax,
     date: datetime,
-    levels: list = [-30, 30],
+    levels=(-30, 30),
     height_km: float = 0.0,
     lon_step: float = 1.0,
     lat_step: float = 0.5,
     pole_margin_deg: float = 0.5,
     color: str = "orange",
+    *,
+    show_equator: bool = True,
+    linestyles="--",
 ):
+    """Draw dip-latitude contours and return (equator, other levels).
+
+    An omitted group is returned as None.
     """
-    Draw ONLY geomagnetic equator (0°) and ±30° dip-latitude isolines on given axes.
-    Returns contour sets (for legend if needed).
-    """
+    if not show_equator and len(levels) == 0:
+        return None, None
 
     lon = np.arange(-180, 181, lon_step)
 
@@ -48,26 +53,29 @@ def geomagnetic_lines(
     # Replace non-finite values so contour can work robustly
     dip = np.where(np.isfinite(dip), dip, np.nan)
 
-    # --- 0° (equator) ---
-    cs0 = ax.contour(
-        lon, lat, dip,
-        levels=[0],
-        linewidths=2.0,
-        colors=[color],
-        transform=ccrs.PlateCarree(),
-    )
+    equator = None
+    if show_equator:
+        equator = ax.contour(
+            lon, lat, dip,
+            levels=[0],
+            linewidths=2.0,
+            linestyles="-",
+            colors=[color],
+            transform=ccrs.PlateCarree(),
+        )
 
-    # --- ±30° ---
-    cs30 = ax.contour(
-        lon, lat, dip,
-        levels=levels,
-        linewidths=1.2,
-        linestyles="--",
-        colors=[color],
-        transform=ccrs.PlateCarree(),
-    )
+    contours = None
+    if len(levels):
+        contours = ax.contour(
+            lon, lat, dip,
+            levels=levels,
+            linewidths=1.2,
+            linestyles=linestyles,
+            colors=[color],
+            transform=ccrs.PlateCarree(),
+        )
 
-    return cs0, cs30
+    return equator, contours
 
 
 def geographic_to_magnetic(

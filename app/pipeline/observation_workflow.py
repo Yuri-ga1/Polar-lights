@@ -3,9 +3,16 @@ from __future__ import annotations
 import os
 from datetime import datetime, date
 import csv
+from collections.abc import Sequence
 from typing import Dict, List, Literal
 
-from app.visualization.aurora_map_plotter import AuroraMapPlotter, find_peak_aurora_time
+from app.visualization.aurora_map_plotter import (
+    DEFAULT_AURORA_GEOMAGNETIC_LEVELS,
+    DEFAULT_AURORA_LEGEND_FONTSIZE,
+    AuroraMapPlotter,
+    find_peak_aurora_time,
+)
+from app.visualization.plot_settings import POINT_RADIUS
 
 
 from app.observation.aurorasaurus_loader import fetch_and_process_aurorasaurus
@@ -69,6 +76,10 @@ def run_observation_workflow(
     map_focus: str | None = "europe",
     map_extent: tuple[float, float, float, float] | list[float] | None = None,
     source: ObservationSource = "aurorasaurus",
+    *,
+    point_radius: float = POINT_RADIUS,
+    legend_fontsize: float = DEFAULT_AURORA_LEGEND_FONTSIZE,
+    geomagnetic_levels: Sequence[float] = DEFAULT_AURORA_GEOMAGNETIC_LEVELS,
 ) -> list[dict[str, str]]:
     """Run the observation workflow for a single date.
 
@@ -95,6 +106,12 @@ def run_observation_workflow(
         ``map_focus`` when provided.
     source : {"aurorasaurus", "spaceweatherlive"}, optional
         Observation source.  Defaults to ``"aurorasaurus"``.
+    point_radius : float, optional
+        Observation marker radius in degrees.
+    legend_fontsize : float, optional
+        Legend font size in typographic points.
+    geomagnetic_levels : sequence of float, optional
+        Signed dip latitudes to plot. Include 0 for the equator or pass [] for no lines.
 
     Returns
     -------
@@ -154,6 +171,9 @@ def run_observation_workflow(
         map_projection=map_projection,
         map_focus=map_focus,
         map_extent=map_extent,
+        point_radius=point_radius,
+        legend_fontsize=legend_fontsize,
+        geomagnetic_levels=geomagnetic_levels,
     )
 
     resolved_plot_time = plot_time or find_peak_aurora_time(
